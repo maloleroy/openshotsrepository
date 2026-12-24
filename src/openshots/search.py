@@ -13,7 +13,7 @@ from uuid import UUID
 from qiskit import QuantumCircuit
 
 from openshots.circuits import physical_form
-from openshots.client import OSRClient
+from openshots.client import OSRClient, check_limit
 from openshots.ideal import Comparison, SearchReport, Verdict, ideal_form
 from openshots.layouts import BitOrder, bit_order, is_unchanged
 from openshots.models import Collection, circuit_to_hash
@@ -91,6 +91,7 @@ def search(
 
     filters = dict(filters)
     limit = filters.pop("limit", None)
+    check_limit(limit)
     # Older versions stored circuits without their physical form.
     same = [client.iter_collections(circuit_hash=exact, **filters)]
     if filters.get("n_qubits") is None:

@@ -353,6 +353,8 @@ def test_limits_count_the_results_that_are_returned(match):
     wanted = circuit([*FIRST[1:], 0], [10])
     shots = server.client().query_shots(circuit=wanted, match=match, limit=1)
     assert [shot.id for shot in shots] == [good]
+    with pytest.raises(ValueError, match="nonnegative"):
+        server.client().query_shots(circuit=wanted, match=match, limit=-1)
 
 
 def test_equal_circuits_need_no_simulation(monkeypatch):

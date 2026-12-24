@@ -279,8 +279,7 @@ class OSRClient:
     def _pages(self, path, filters):
         filters = {k: v for k, v in filters.items() if v is not None}
         remaining = filters.pop("limit", None)
-        if remaining is not None and (type(remaining) is not int or remaining < 0):
-            raise ValueError("limit must be a nonnegative integer")
+        check_limit(remaining)
         seen = set()
         while remaining is None or remaining > 0:
             page = self._json(
@@ -408,6 +407,11 @@ class OSRClient:
             return self.client.get("/health").status_code == 200
         except httpx.RequestError:
             return False
+
+
+def check_limit(limit: Any) -> None:
+    if limit is not None and (type(limit) is not int or limit < 0):
+        raise ValueError("limit must be a nonnegative integer")
 
 
 _default_client: OSRClient | None = None
