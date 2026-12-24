@@ -28,10 +28,11 @@ from qiskit.providers import JobStatus
 from openshots.circuits import PhysicalForm, physical_form
 from openshots.client import OSRClient
 from openshots.ideal import Comparison, Memory, Verdict, ideal_form
+from openshots.layouts import bit_order, move_shots, pack, unpack
 from openshots.local import LocalStore
 from openshots.models import circuit_to_hash
 from openshots.replay import Histogram, Slice, draw, plan
-from openshots.runs import Match, Outputs, Query, Run, RunSource
+from openshots.runs import Match, Query, Run, RunSource
 from openshots.samplers import Setup, canonical_text, inspect_sampler
 from openshots.server import ServerRuns
 
@@ -561,7 +562,10 @@ class SamplerCache:
             histogram = self.store.histogram(part.run)
             shots = draw(histogram, part.run.id, part.start, part.stop)
             if point.form is not None and part.run.physical == point.form.hash:
-                shots = _rearrange(shots, part.run.outputs or (), point.form.outputs)
+                order = bit_order(part.run.outputs or (), point.form.outputs)
+                if order is None:
+                    raise ValueError(f"the measurements of run {part.run.id} differ")
+                shots = move_shots(shots, order)
             parts.append(shots)
         return Answer(np.concatenate(parts), slices, point)
 
@@ -636,29 +640,6 @@ def _register_bits(circuit: QuantumCircuit) -> bool:
     }
 
 
-def _bits(shots: Shots) -> Shots:
-    """Unpack one row per shot. Column `i` is classical bit `i`."""
-    return np.unpackbits(shots, axis=1)[:, ::-1]
-
-
-def _packed(bits: Shots) -> Shots:
-    padding = -bits.shape[1] % 8
-    return np.packbits(np.pad(bits, ((0, 0), (0, padding)))[:, ::-1], axis=1)
-
-
-def _rearrange(shots: Shots, stored: Outputs, wanted: Outputs) -> Shots:
-    """Move each result to the classical bit that the caller's circuit puts it in."""
-    if stored == wanted:
-        return shots
-    place = {output: i for i, output in enumerate(stored) if output is not None}
-    bits = _bits(shots)
-    moved = np.zeros((len(shots), len(wanted)), np.uint8)
-    for i, output in enumerate(wanted):
-        if output is not None:
-            moved[:, i] = bits[:, place[output]]
-    return _packed(moved)
-
-
 def _joint_shots(circuit: QuantumCircuit, data: Any, index: tuple[int, ...]) -> Shots:
     """Join the registers of a result, shot by shot, into the bits of the circuit."""
     registers = [(register, data[register.name]) for register in circuit.cregs]
@@ -673,14 +654,14 @@ def _joint_shots(circuit: QuantumCircuit, data: Any, index: tuple[int, ...]) -> 
     joint = np.zeros((count, circuit.num_clbits), np.uint8)
     seen = set()
     for register, bits in registers:
-        values = _bits(bits.array[index])
+        values = unpack(bits.array[index])
         for i, bit in enumerate(register):
             position = circuit.find_bit(bit).index
             if position in seen and (joint[:, position] != values[:, i]).any():
                 raise ValueError("overlapping registers disagree")
             seen.add(position)
             joint[:, position] = values[:, i]
-    return _packed(joint)
+    return pack(joint)
 
 
 def _joint_counts(circuit: QuantumCircuit, data: Any, loc: tuple[int, ...]):

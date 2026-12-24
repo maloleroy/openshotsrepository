@@ -315,8 +315,11 @@ class OSRClient:
     ) -> Iterator[Collection]:
         """List published results, newest first.
 
-        `match` says how similar to `circuit` the circuit of a result must be. With
-        `ideal`, `report` receives the numbers of circuits that were compared or not.
+        `match` says how similar to `circuit` the circuit of a result must be. States
+        are given in the classical bits of `circuit`: see `Collection.bit_order`. With
+        `physical` and `ideal`, results that cannot be compared are left out, with a
+        warning, and `report` receives the numbers of circuits compared or left out.
+        Without `circuit`, states are in the bits of the circuits that were measured.
         `backend` is a name or a Qiskit backend, whose target says which gates are free
         when circuits are compared as `physical`.
         """

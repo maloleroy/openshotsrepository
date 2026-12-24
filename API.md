@@ -153,13 +153,15 @@ osr.results().filter(backend=backend, circuit=qc, match="physical")
 osr.SamplerCache(sampler, match="ideal")
 ```
 
-**physical** ignores the names of circuits and registers, labels, metadata, the global phase, the order of instructions that share no qubit, and which classical bit receives which result: counts come back in the layout of your circuit. It also ignores `rz` and other diagonal gates directly before the last measurement of a qubit, if the target of the backend says that they take no time on this qubit. Everything else matters: qubits, angles to the last digit, barriers, delays and their units, the direction of symmetric gates, the size of the circuit. Circuits with control flow, custom gates or a classical bit that is measured twice have no physical form, and are matched exactly.
+**physical** ignores the names of circuits and registers, labels, metadata, the global phase, the order of instructions that share no qubit, and which classical bit receives which result: counts come back [in the bits of your circuit](#order-of-the-bits). It also ignores `rz` and other diagonal gates directly before the last measurement of a qubit, if the target of the backend says that they take no time on this qubit. Everything else matters: qubits, angles to the last digit, barriers, delays and their units, the direction of symmetric gates, the size of the circuit. Circuits with control flow, custom gates or a classical bit that is measured twice have no physical form, and are matched exactly.
 
 It is the default of SamplerCache because it cannot mix circuits that a device would treat differently, and avoids needless jobs. Searches keep `exact`, so that existing scripts return the same results. In a search, give the Qiskit backend itself instead of its name to ignore the gates that take no time.
 
+Each level includes the previous one.
+
 **ideal** compares the exact distributions of the classical bits from |0...0>, with a tolerance of 1e-9 on their total variation distance. Two compilations of a circuit match, and so does a circuit whose gates were folded to amplify its noise. **On hardware, such circuits give different results.** Use this level to gather data about a distribution, not to compare noise. SamplerCache only uses it if you ask, on the same backend with the same options, and says so in the metadata.
 
-A comparison has three outcomes: match, no match, or undecided, which never counts as a match. Circuits are undecided when more than 20 qubits matter for their results (idle ones are removed, and ancillas count), when they need too many operations, or when they have no physical form. At most 200 circuits are compared with one, within a fixed number of operations, about 20 seconds. A search looks at the 1000 newest results that meet its other filters, and reports what it left out:
+A comparison has three outcomes: match, no match, or undecided, which never counts as a match. Circuits are undecided when more than 20 qubits matter for their results (idle ones are removed, and ancillas count), when they need too many operations, or when they have no physical form. At most 200 circuits are compared with one, within a fixed number of operations, about 20 seconds. A search looks at the 1000 newest results that meet its other filters, in addition to those of circuits that are the same at the `physical` level. Searches at both levels report what they left out:
 
 ```python
 query = osr.results().filter(circuit=qc, match="ideal")
@@ -170,12 +172,32 @@ query.report.complete  # False: results may have been missed
 
 `iter_collections`, `iter_shots` and `query_shots` accept `match=` too, and `report=osr.SearchReport()`.
 
+### Order of the bits
+
+Circuits that are the same at the `physical` level can put the same measurements in different classical bits. SamplerCache and searches move the bits of their results to those of the circuit you give, for counts and for weights. The rest of the record still describes the circuit that was measured, and says so:
+
+```python
+collection = next(client.iter_collections(circuit=qc, match="physical"))
+collection.bit_order    # None: the states are those stored on the server
+                        # (2, 0, 1): bit 0 of a state is the stored bit 2, and so on
+collection.metadata     # the stored record, with the hash of the circuit that was measured
+query.all()[0].metadata.bit_order                # the same, for a Shot
+client.get_collection(collection.id).values()    # the states as they are stored
+```
+
+Checksums, order and totals are checked on the stored data, before the bits are moved. Bits that no measurement sets go to bits that no measurement sets. `iter_entries()` still reads one block at a time, but moved states are not sorted.
+
+A result whose bits cannot be placed for sure is left out with a warning, and counted in `query.report`: its circuit has no valid physical form on the server, or it comes after the limits on what one search reads (1000 circuits, 100 MB).
+
+`client.iter_collections(physical_hash=...)`, without a circuit, is the raw filter of the server: each result keeps the bits of its own circuit. Read their `outputs` before you add them up.
+
 Circuits published by older versions have no physical form. Searches find them with `exact` only, and `ideal` counts them as undecided.
 
 The physical form is a text, hashed with SHA-256 (`osr-physical-v1`): a line `osr-physical-v1`, a line `qubits N`, then one instruction per line, `name qubit qubit | angle angle`, with angles as hexadecimal floating-point numbers and a unit before the duration of a delay. The order is the smallest one, by name and qubits, among those that keep the sequence of every qubit.
 
 ### Changes from earlier versions of 0.2
 
+- Searches with `match="physical"` or `"ideal"` return counts in the bits of the circuit that is given.
 - SamplerCache used the server of `OSR_SERVER_URL` by default, and published every new result. It now works on this machine only. Give `client` to look up on a server, and `publish=True` as well to publish.
 - `auto_store` only controls the local store.
 - Sampler options are part of the match. Results published until now have no recorded options: they can be searched, but are not reused. `sample_cache` requires `sampler_options`.

@@ -23,7 +23,8 @@ class ResultsQuery[ResultT]:
     _as_int: bool = False
     _projections: tuple[FieldDescriptor, ...] = ()
     report: SearchReport | None = None
-    """What the last search with `match="ideal"` compared, updated as it is read."""
+    """What the last search with `match="physical"` or `match="ideal"` compared, updated
+    as its results are read."""
 
     def filter(
         self,
@@ -49,8 +50,9 @@ class ResultsQuery[ResultT]:
             circuit: Filter by circuit.
             match: How similar to `circuit` the circuits must be. `exact`, the default:
                 identical. `physical`: the hardware is asked to do the same. `ideal`:
-                the same results on a perfect machine. Results of circuits that are too
-                large to decide are left out: read `report` after the search.
+                the same results on a perfect machine. Counts are given in the classical
+                bits of `circuit`. Results of circuits that cannot be compared are left
+                out: read `report` after the search.
             circuit_hash: Filter by circuit hash.
             n_qubits: Filter by number of qubits.
 
@@ -119,8 +121,8 @@ class ResultsQuery[ResultT]:
         return get_client() if self._client is None else self._client
 
     def _arguments(self) -> dict[str, Any]:
-        """Filters for the client. An ideal search also gets a new report to fill."""
-        if self._filters.get("match") != "ideal":
+        """Filters for the client. A search by similarity gets a new report to fill."""
+        if "match" not in self._filters:
             return self._filters
         self.report = SearchReport()
         return {**self._filters, "report": self.report}

@@ -116,13 +116,14 @@ class FakeServer:
         return next(upload for upload in self.uploads.values() if upload["id"] == id)
 
     def _publish(self, upload: dict[str, Any]) -> dict[str, Any]:
+        weighted = not upload["result_kind"].endswith("_counts")
         entries = [
             entry
             for chunk in upload["chunks"]
             for entry in decode_block(
                 bytes.fromhex(chunk),
                 width=upload["n_qubits"],
-                weighted=False,
+                weighted=weighted,
                 checksum=hashlib.sha256(bytes.fromhex(chunk)).hexdigest(),
             )
         ]
@@ -135,7 +136,8 @@ class FakeServer:
             "created_at": datetime.now().astimezone().isoformat(),
             "chunks": len(upload["chunks"]),
             "entries": len(entries),
-            "shots": sum(int(n) for _, n in entries),
+            "shots": None if weighted else sum(int(n) for _, n in entries),
+            "weight_sum": sum(n for _, n in entries) if weighted else None,
         }
         return self.records.setdefault(record["id"], record)
 
