@@ -1,16 +1,14 @@
 """Query interface for the Open Shots Repository."""
 
-from __future__ import annotations
-
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast, overload
+from typing import Any, cast, get_args, overload
 
+from openshots.client import OSRClient, get_client
+from openshots.fields import FieldDescriptor, project
+from openshots.ideal import SearchReport
 from openshots.models import Shot, circuit_to_hash
-
-if TYPE_CHECKING:
-    from openshots.client import OSRClient
-    from openshots.fields import FieldDescriptor
+from openshots.runs import Match
 
 
 @dataclass
@@ -24,17 +22,20 @@ class ResultsQuery[ResultT]:
     _filters: dict[str, Any] = field(default_factory=dict)
     _as_int: bool = False
     _projections: tuple[FieldDescriptor, ...] = ()
+    report: SearchReport | None = None
+    """What the last search with `match="ideal"` compared, updated as it is read."""
 
     def filter(
         self,
-        condition: FilterCondition | None = None,
+        condition: "FilterCondition | None" = None,
         *,
-        backend: str | None = None,
+        backend: Any | None = None,
         circuit: Any | None = None,
+        match: Match | None = None,
         circuit_hash: str | None = None,
         n_qubits: int | None = None,
         **metadata_filters: Any,
-    ) -> ResultsQuery[ResultT]:
+    ) -> "ResultsQuery[ResultT]":
         """Add filter conditions to the query.
 
         Can be called with keyword arguments or with a FilterCondition
@@ -42,8 +43,14 @@ class ResultsQuery[ResultT]:
 
         Args:
             condition: A FilterCondition object (e.g., from openshots.filters).
-            backend: Filter by backend name.
-            circuit: Filter by circuit (will be hashed).
+            backend: Filter by backend name. With `match="physical"`, give the Qiskit
+                backend itself if gates that take no time, such as `rz`, may be ignored
+                before measurements.
+            circuit: Filter by circuit.
+            match: How similar to `circuit` the circuits must be. `exact`, the default:
+                identical. `physical`: the hardware is asked to do the same. `ideal`:
+                the same results on a perfect machine. Results of circuits that are too
+                large to decide are left out: read `report` after the search.
             circuit_hash: Filter by circuit hash.
             n_qubits: Filter by number of qubits.
 
@@ -70,15 +77,28 @@ class ResultsQuery[ResultT]:
         new_filters = self._filters.copy()
         new_filters.update(metadata_filters)
 
+        if match is not None and circuit is None:
+            raise ValueError("match= compares with a circuit: give circuit= as well")
+        if match is not None and match not in get_args(Match.__value__):
+            raise ValueError(f"match must be one of {get_args(Match.__value__)}")
+
         # Handle FilterCondition
-        if condition is not None:
-            new_filters.update(condition.to_dict())
+        conditions = {} if condition is None else condition.to_dict()
+        new_circuit = circuit is not None or circuit_hash is not None
+        if new_circuit or "circuit_hash" in conditions:
+            # The last circuit given replaces the others.
+            for name in ("circuit", "match", "circuit_hash"):
+                new_filters.pop(name, None)
+        new_filters.update(conditions)
 
         # Handle keyword arguments
         if backend is not None:
             new_filters["backend"] = backend
 
-        if circuit is not None:
+        if circuit is not None and match not in (None, "exact"):
+            new_filters.pop("circuit_hash", None)  # from the condition
+            new_filters.update(circuit=circuit, match=match)
+        elif circuit is not None:
             new_filters["circuit_hash"] = circuit_to_hash(circuit)
         elif circuit_hash is not None:
             new_filters["circuit_hash"] = circuit_hash
@@ -96,22 +116,23 @@ class ResultsQuery[ResultT]:
     @property
     def client(self) -> OSRClient:
         """Get the client, using the default if not set."""
-        if self._client is None:
-            from openshots.client import get_client
+        return get_client() if self._client is None else self._client
 
-            return get_client()
-        return self._client
+    def _arguments(self) -> dict[str, Any]:
+        """Filters for the client. An ideal search also gets a new report to fill."""
+        if self._filters.get("match") != "ideal":
+            return self._filters
+        self.report = SearchReport()
+        return {**self._filters, "report": self.report}
 
     def _execute(self) -> list[Shot]:
         """Execute the query and return results."""
-        return self.client.query_shots(**self._filters)
+        return self.client.query_shots(**self._arguments())
 
     def __iter__(self) -> Iterator[ResultT]:
         """Iterate over shot counts."""
-        for shot in self.client.iter_shots(**self._filters):
+        for shot in self.client.iter_shots(**self._arguments()):
             if self._projections:
-                from openshots.fields import project
-
                 yield cast(
                     ResultT,
                     tuple(
@@ -135,7 +156,7 @@ class ResultsQuery[ResultT]:
         """
         if self._projections:
             raise TypeError("concat applies to count mappings, not field projections")
-        shots = self.client.iter_shots(**self._filters)
+        shots = self.client.iter_shots(**self._arguments())
 
         if self._as_int:
             result: dict[int, int] = {}
@@ -152,16 +173,13 @@ class ResultsQuery[ResultT]:
 
     def count(self) -> int:
         """Return the number of matching shots."""
-        return sum(
-            1 for c in self.client.iter_collections(**self._filters) if not c.weighted
-        )
+        found = self.client.iter_collections(**self._arguments())
+        return sum(1 for c in found if not c.weighted)
 
     def first(self) -> Shot | ResultT | None:
         """Return the first shot or projection, or None if no matches."""
-        shot = next(self.client.iter_shots(**{**self._filters, "limit": 1}), None)
+        shot = next(self.client.iter_shots(**{**self._arguments(), "limit": 1}), None)
         if shot is not None and self._projections:
-            from openshots.fields import project
-
             return cast(
                 ResultT,
                 tuple(project(descriptor, shot) for descriptor in self._projections),
@@ -184,7 +202,7 @@ class FilterCondition:
             "combine conditions with &: (backend == name) & (n_qubits == width)"
         )
 
-    def __and__(self, other: FilterCondition) -> FilterCondition:
+    def __and__(self, other: "FilterCondition") -> "FilterCondition":
         """Combine two conditions with AND."""
         combined = self._conditions.copy()
         combined.update(other._conditions)
@@ -260,8 +278,6 @@ def results(
         ...     print(counts)
     """
     if isinstance(client, (list, tuple)):
-        from openshots.fields import FieldDescriptor
-
         if not all(isinstance(descriptor, FieldDescriptor) for descriptor in client):
             raise TypeError("projections must be FieldDescriptor objects")
         return ResultsQuery[tuple[Any, ...]](_projections=tuple(client))

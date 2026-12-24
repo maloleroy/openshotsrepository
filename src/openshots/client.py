@@ -1,9 +1,7 @@
 """HTTP API, immutable resources and chunked result transport."""
 
-from __future__ import annotations
-
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,7 +14,10 @@ from openshots.equivalence import (
     EquivalentProblems,
     parse_mapping,
 )
+from openshots.ideal import SearchReport
 from openshots.models import Collection, Shot, circuit_fingerprint, circuit_to_hash
+from openshots.runs import Match
+from openshots.samplers import name_of_backend
 
 
 @dataclass
@@ -302,7 +303,35 @@ class OSRClient:
             seen.add(cursor)
             filters["cursor"] = cursor
 
-    def iter_collections(self, *, circuit=None, circuit_hash=None, **filters):
+    def iter_collections(
+        self,
+        *,
+        circuit=None,
+        circuit_hash=None,
+        backend: Any = None,
+        match: Match = "exact",
+        report: SearchReport | None = None,
+        **filters,
+    ) -> Iterator[Collection]:
+        """List published results, newest first.
+
+        `match` says how similar to `circuit` the circuit of a result must be. With
+        `ideal`, `report` receives the numbers of circuits that were compared or not.
+        `backend` is a name or a Qiskit backend, whose target says which gates are free
+        when circuits are compared as `physical`.
+        """
+        from openshots.search import search
+
+        if backend is not None:
+            filters["backend"] = name_of_backend(backend)
+            if filters["backend"] is None:
+                raise ValueError("backend must be a name, or a backend that has one")
+        if match != "exact":
+            if circuit is None or circuit_hash is not None:
+                raise ValueError(f"match={match!r} compares with circuit=, not a hash")
+            report = report or SearchReport()
+            yield from search(self, circuit, match, backend, filters, report)
+            return
         if circuit is not None:
             circuit_hash = circuit_to_hash(circuit)
         if circuit_hash is not None:

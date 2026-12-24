@@ -225,7 +225,10 @@ def find_backend(sampler: object) -> Any | None:
     return sampler.backend() if callable(sampler.backend) else sampler.backend
 
 
-def _backend_name(backend: object) -> str | None:
+def name_of_backend(backend: object) -> str | None:
+    """Name of a backend, which can be given as its name."""
+    if isinstance(backend, str):
+        return backend or None
     if not isinstance(backend, HasName):
         return None
     name = backend.name() if callable(backend.name) else backend.name
@@ -279,7 +282,7 @@ def inspect_sampler(
 ) -> Setup:
     """Describe a sampler. The keywords state what cannot be read from it."""
     backend = find_backend(sampler)
-    name = backend_name or _backend_name(backend)
+    name = backend_name or name_of_backend(backend)
     kind = result_kind or _result_kind(sampler, backend, name)
     options = read_options(sampler, declared)
     problem = None

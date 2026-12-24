@@ -360,3 +360,25 @@ class Comparison:
 
 def _key(form: PhysicalForm) -> Key:
     return form.hash, form.outputs
+
+
+@dataclass
+class SearchReport:
+    """What a search with `match="ideal"` found, in numbers of stored circuits."""
+
+    matched: int = 0
+    rejected: int = 0
+    undecided: int = 0
+    """Too large to be simulated, or stored without what is needed to compare them."""
+    unchecked: int = 0
+    """Found after the limits on the number of circuits and of operations."""
+    truncated: bool = False
+    """Whether older results exist that were not looked at."""
+    finished: bool = False
+    """False if the results were not read until the end."""
+
+    @property
+    def complete(self) -> bool:
+        """Whether every result that matches was found."""
+        missing = self.undecided or self.unchecked or self.truncated
+        return self.finished and not missing
