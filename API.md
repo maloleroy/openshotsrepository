@@ -22,6 +22,37 @@ Use `store_collection(values, metadata=...)` for count/float mappings, or `store
 
 `store_circuit(qc, problem_id=..., qaoa_p=..., data=...)` fingerprints bound QASM3 bytes. Circuits unsupported by QASM3 export (for example initialize) use an explicit artifact-sha256-v1 QPY fingerprint. Use `store_artifact`, `create_resource`, `get_resource` and `iter_resources` for original circuit archives, sources, problems, solutions, calibration and executions. `get_artifact` validates the content checksum. Every server resource ID is UUIDv4; fingerprints are separate content hashes.
 
+## Equivalent problems
+
+Two problems can be the same up to a variable change: relabelled variables, complemented bits, a positive scale or a constant. The server finds them and says how to translate the states of one into the states of the other. State the objective as a QUBO or an Ising problem; for an unconstrained `maxcut` with weighted `edges`, it is derived.
+
+```python
+problem = client.create_resource("problems", {
+    "kind": "portfolio",
+    "n_variables": 3,
+    "data": {"quadratic_objective": {
+        "form": "qubo",  # or "ising", with spin = 1 - 2 * bit
+        "sense": "minimize",
+        "linear": [[0, -1.5], [2, 3]],
+        "quadratic": [[0, 1, 0.1], [1, 2, 4]],
+    }},
+})
+found = client.equivalent_problems(problem["id"])
+for other in found.problems:
+    other.problem["id"]
+    other.mapping.apply("011")                    # state of the other problem
+    other.mapping.objective(-1.5)                 # its objective, as an exact Fraction
+    other.mapping.inverse().apply("110")          # back to a state of this problem
+```
+
+`StateMapping.apply` takes an integer or a bitstring and returns the same type. Bit i is variable i, bit 0 is the least significant, and strings show the most significant bit first. `first.then(second)` composes two mappings. To translate counts, apply the mapping to each key: `{mapping.apply(state): n for state, n in counts.items()}`.
+
+An empty list is only conclusive if `found.complete` is true: otherwise, problems of the same size are still undecided, or `limit=` was reached. `equivalent_problems` raises ValueError when the problem itself is undecided (`unknown`) or states no quadratic objective (`not_applicable`); `problem["equivalence"]` holds the status, the reason and the `canonical_hash`, which `iter_resources("problems", canonical_hash=...)` accepts as a filter.
+
+Coefficients are compared exactly, as the decimals that Python prints: `0.1 + 0.2` and `0.3` are different, and so is a copy scaled by a rounded factor. Prefer integers when you can. The full definition and its limits are in the server's `docs/api.md`.
+
+Equivalence relates ideal problems. Equivalent problems run on different qubits, with different noise, so their counts are not interchangeable and SamplerCache never uses it.
+
 ## SamplerCache
 
 The wrapper supports V2 PUB batches, parameter sweeps and classical registers, plus legacy V1 sampler results. A cache hit uses only confirmed hardware counts from the requested backend and exact bound circuit/width. Historical runs can be combined. Set executed_after/executed_before/calibration_id on the wrapper for narrower reuse.

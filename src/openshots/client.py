@@ -9,6 +9,11 @@ from dataclasses import dataclass
 import httpx
 
 from openshots.binary import encode_blocks, normalize
+from openshots.equivalence import (
+    EquivalentProblem,
+    EquivalentProblems,
+    parse_mapping,
+)
 from openshots.models import Collection, Shot, circuit_fingerprint, circuit_to_hash
 
 
@@ -74,6 +79,32 @@ class OSRClient:
 
     def iter_resources(self, resource: str, **filters):
         yield from self._pages(f"/{resource}", filters)
+
+    def equivalent_problems(
+        self, problem_id: str, *, limit: int | None = None
+    ) -> EquivalentProblems:
+        """List the problems that are the same as this one up to a variable change.
+
+        Raises ValueError if the server could not decide, or if the problem has no
+        quadratic objective: neither means that no equivalent problem exists.
+        """
+        path = f"/problems/{problem_id}/equivalents"
+        summary = self._json("GET", path, params={"limit": 1})
+        equivalence = summary["equivalence"]
+        if equivalence["status"] != "canonical":
+            raise ValueError(
+                f"equivalence of problem {problem_id} is {equivalence['status']}: "
+                f"{equivalence['detail']}"
+            )
+        problems = [
+            EquivalentProblem(item["problem"], parse_mapping(item["mapping"]))
+            for item in self._pages(path, {"limit": limit})
+        ]
+        return EquivalentProblems(
+            canonical_hash=equivalence["canonical_hash"],
+            problems=problems,
+            complete=summary["complete"] and (limit is None or len(problems) < limit),
+        )
 
     def store_artifact(
         self,
