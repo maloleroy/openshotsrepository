@@ -55,13 +55,135 @@ Equivalence relates ideal problems. Equivalent problems run on different qubits,
 
 ## SamplerCache
 
-The wrapper supports V2 PUB batches, parameter sweeps and classical registers, plus legacy V1 sampler results. A cache hit uses only confirmed hardware counts from the requested backend and exact bound circuit/width. Historical runs can be combined. Set executed_after/executed_before/calibration_id on the wrapper for narrower reuse.
+```python
+import openshots as osr
 
-Each request receives exactly its requested observation count. Counts retain joint register correlations; cached shot order is reconstructed and labeled. If one PUB/parameter point misses, the entire batch delegates to the wrapped sampler. Unsupported run options also delegate. HTTP cache failures delegate; malformed cached data raises an error.
+sampler = osr.SamplerCache(qiskit_sampler)
+job = sampler.run(circuit, shots=1024)  # stored shots, or a real job
+job.from_cache                          # True if nothing was executed
+job.result()                            # a miss is stored when its result is read
+```
 
-Auto-storage occurs once when a delegated job's result is retrieved. V2 raw observations retain register correlations, bound parameters and job ID. Simulator results are labeled simulation_counts when backend evidence establishes that; unknown origins stay unknown_counts. `result_kind=` can explicitly declare origin when a provider cannot expose it. V1 quasi distributions are stored as quasi_probabilities and cannot satisfy the hardware cache.
+The wrapper supports V2 PUB batches, parameter sweeps and classical registers, plus legacy V1 samplers. Reused V2 results are normal Qiskit PrimitiveResult/SamplerPubResult/DataBin/BitArray objects, with joint register correlations. The methods of real jobs stay available on delegated ones.
 
-Parent/backend job methods remain available through delegation. Cached jobs return `from_cache=True`; cached V2 results are normal Qiskit PrimitiveResult/SamplerPubResult/DataBin/BitArray objects.
+### Where results are kept, and who can see them
+
+| Setting | Looks up | Stores |
+| --- | --- | --- |
+| `SamplerCache(sampler)` | this machine | this machine |
+| `SamplerCache(sampler, client)` | this machine, then the server of `client` | this machine |
+| `SamplerCache(sampler, client, publish=True)` | this machine, then the server | this machine, and **publicly on the server, for good** |
+| `auto_store=False` with any of these | the same | not on this machine |
+
+Without `client`, no server is contacted, whatever `OSR_SERVER_URL` says: even a lookup tells a server which circuits you are working on. A lookup on a server sends the hash of the circuit, the backend, the sampler options and the width.
+
+The local store is an SQLite file that only you can read: `openshots/runs.sqlite3` in the user's cache directory, or the file given by the environment variable `OSR_CACHE_PATH` or by `store=`. Several processes can use it at once, on a local disk; SQLite's locks are not reliable on some network drives.
+
+```python
+store = osr.LocalStore()                  # or osr.LocalStore(Path("project.sqlite3"))
+store.path, store.count()
+store.clear()                             # erase every result of the file
+osr.SamplerCache(sampler, store=store)
+```
+
+A damaged file raises `LocalStoreError` instead of returning doubtful results, and so does a file written by a newer version. The file is not encrypted.
+
+### What is reused
+
+A stored run answers a request only if all of these are the same:
+
+- the backend, by name, and the measured width;
+- the sampler options that can change the distribution (below);
+- the circuit, at the chosen [match level](#match-levels).
+
+Only raw hardware counts are reused. The kind of counts comes from the backend: simulators and mock devices are never reused, nor are samplers whose backend does not tell. Declare `result_kind="hardware_counts"` if yours does not. V1 samplers can reuse stored shots, but return quasi-probabilities, which are never reused. `executed_after`, `executed_before` (ISO 8601 with a time zone) and `calibration_id` narrow the reuse; runs whose execution time is not known do not pass the time limits.
+
+**Options.** They are read from the samplers of `qiskit-ibm-runtime`. Dynamical decoupling, twirling, `rep_delay`, `init_qubits` and `meas_type` must be equal, as well as the calibration and the fractional gates of the loaded backend. An option that is not set is left to the provider: it differs from an explicit value, even if this value is the default today. The options that cannot change the distribution, such as job tags, are ignored: `openshots.samplers.IGNORED_OPTIONS` lists them with the reasons. The cache steps aside, with a warning, when it cannot be sure: experimental options, a runtime image, an option that this version does not know, or another sampler class. For the latter, declare the options yourself, and list everything that can change the distribution:
+
+```python
+osr.SamplerCache(my_sampler, options={"twirling": True, "mitigation": "none"})
+```
+
+A call with other run options than `shots` always goes to the sampler, and is not recorded.
+
+### Repeated requests
+
+Within one object, no shot is returned twice. If 3000 shots of a circuit are stored, three requests for 1000 get three disjoint parts, and the fourth is executed. A call is answered as a whole: if one circuit of a batch or one point of a sweep misses, the sampler runs the whole call, and no stored shot is used up.
+
+A new object starts again from the beginning, so a script that is run again gets the same shots in the same order, and costs nothing. Results stored later, by this script or another, do not change what it gets.
+
+Shots are drawn without replacement, in an order fixed by the identifier of the run (`osr-shot-order-v1`: shot `i` of the histogram, sorted by state, gets the `i`-th 64-bit little-endian word of SHAKE-256 of `osr-shot-order-v1:<run id>`, and shots are used by increasing word). This is not the order of the measurements, which is not stored: results say `shot_order: "reconstructed_from_counts"`.
+
+Limits to keep in mind when you compute error bars:
+
+- Parts of one run share its calibration and its drift. They differ by shot noise only, unlike jobs submitted at different times.
+- Two objects, two processes or two people get **the same** shots for the same requests. Use one object for the repetitions of an experiment.
+- A replay is identical if the results were read in the order of the calls. If other programs stored the same circuits while the script was first running, a later replay can group the runs differently.
+
+### Origin of a result
+
+```python
+job.result()[0].metadata["osr"]
+# {"reused": True, "match": "physical", "shot_order": "reconstructed_from_counts",
+#  "collection_ids": [[...]],
+#  "runs": [[{"run_id": ..., "server": None, "match": "physical", "shots": [0, 1000],
+#             "run_shots": 3000, "executed_from": ..., "executed_to": ...}]]}
+```
+
+`runs` and `collection_ids` have one list per point of the sweep. `server` is None for a run that was measured on this machine. V1 results have the same fields in their metadata.
+
+### Results from a server
+
+The client checks that the circuit has the hash that was asked for, that backend, options and width are the same, and that the counts match their checksums and total. Records that fail are skipped, and a server that does not answer only causes a warning. Runs that are used are copied to the local store, so that a replay does not depend on the server. They are only used again by objects that are given the same server. A correction published later does not reach these copies: call `store.clear()` to forget them.
+
+**These checks cannot tell whether a result was really measured. Results from a server are as trustworthy as the people who can publish there.** Today, anyone who can reach a server can publish on it.
+
+## Match levels
+
+SamplerCache and searches accept the same `match`:
+
+| `match` | Two circuits are the same if | Default for |
+| --- | --- | --- |
+| `"exact"` | they are identical, including the names of the registers | searches |
+| `"physical"` | they ask the hardware to do the same | SamplerCache |
+| `"ideal"` | they have the same results on a perfect machine | nothing |
+
+```python
+osr.results().filter(backend=backend, circuit=qc, match="physical")
+osr.SamplerCache(sampler, match="ideal")
+```
+
+**physical** ignores the names of circuits and registers, labels, metadata, the global phase, the order of instructions that share no qubit, and which classical bit receives which result: counts come back in the layout of your circuit. It also ignores `rz` and other diagonal gates directly before the last measurement of a qubit, if the target of the backend says that they take no time on this qubit. Everything else matters: qubits, angles to the last digit, barriers, delays and their units, the direction of symmetric gates, the size of the circuit. Circuits with control flow, custom gates or a classical bit that is measured twice have no physical form, and are matched exactly.
+
+It is the default of SamplerCache because it cannot mix circuits that a device would treat differently, and avoids needless jobs. Searches keep `exact`, so that existing scripts return the same results. In a search, give the Qiskit backend itself instead of its name to ignore the gates that take no time.
+
+**ideal** compares the exact distributions of the classical bits from |0...0>, with a tolerance of 1e-9 on their total variation distance. Two compilations of a circuit match, and so does a circuit whose gates were folded to amplify its noise. **On hardware, such circuits give different results.** Use this level to gather data about a distribution, not to compare noise. SamplerCache only uses it if you ask, on the same backend with the same options, and says so in the metadata.
+
+A comparison has three outcomes: match, no match, or undecided, which never counts as a match. Circuits are undecided when more than 20 qubits matter for their results (idle ones are removed, and ancillas count), when they need too many operations, or when they have no physical form. At most 200 circuits are compared with one, within a fixed number of operations, about 20 seconds. A search looks at the 1000 newest results that meet its other filters, and reports what it left out:
+
+```python
+query = osr.results().filter(circuit=qc, match="ideal")
+shots = query.all()
+query.report           # SearchReport(matched=3, rejected=12, undecided=1, unchecked=0, ...)
+query.report.complete  # False: results may have been missed
+```
+
+`iter_collections`, `iter_shots` and `query_shots` accept `match=` too, and `report=osr.SearchReport()`.
+
+Circuits published by older versions have no physical form. Searches find them with `exact` only, and `ideal` counts them as undecided.
+
+The physical form is a text, hashed with SHA-256 (`osr-physical-v1`): a line `osr-physical-v1`, a line `qubits N`, then one instruction per line, `name qubit qubit | angle angle`, with angles as hexadecimal floating-point numbers and a unit before the duration of a delay. The order is the smallest one, by name and qubits, among those that keep the sequence of every qubit.
+
+### Changes from earlier versions of 0.2
+
+- SamplerCache used the server of `OSR_SERVER_URL` by default, and published every new result. It now works on this machine only. Give `client` to look up on a server, and `publish=True` as well to publish.
+- `auto_store` only controls the local store.
+- Sampler options are part of the match. Results published until now have no recorded options: they can be searched, but are not reused. `sample_cache` requires `sampler_options`.
+- Repeated requests return new shots, then run the sampler. They returned the same shots.
+- Samplers whose options or kind of backend cannot be read are not reused any more, unless you declare them.
+- Inconsistent data from a server is skipped with a warning. It raised an error.
+- `executed_after` and `executed_before` need a time zone, and are checked when the object is created.
+- Publishing circuits requires a server that knows physical forms: update the server first.
 
 ## Filters and server setup
 

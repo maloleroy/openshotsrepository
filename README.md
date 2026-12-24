@@ -40,6 +40,8 @@ job = sampler.run(circuit, shots=1024)
 result = job.result()
 ```
 
+Results are kept in a private file on your machine, and nothing is sent anywhere. Running a script again returns the same results; asking twice for the same circuit within a script returns new shots. To also use the results that others published, give a server: `osr.SamplerCache(qiskit_sampler, osr.OSRClient())`. Add `publish=True` to make your new results public, for good. See [API.md](API.md#samplercache).
+
 ### Filter expressions
 
 ```python
