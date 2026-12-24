@@ -114,7 +114,9 @@ class ResultsQuery[ResultT]:
 
                 yield cast(
                     ResultT,
-                    tuple(project(descriptor, shot) for descriptor in self._projections),
+                    tuple(
+                        project(descriptor, shot) for descriptor in self._projections
+                    ),
                 )
             elif self._as_int:
                 yield cast(ResultT, shot.counts_int())
@@ -239,7 +241,10 @@ def results(client: OSRClient | None = None) -> ResultsQuery[dict[str, int]]: ..
 
 
 def results(
-    client: OSRClient | list[FieldDescriptor] | tuple[FieldDescriptor, ...] | None = None,
+    client: OSRClient
+    | list[FieldDescriptor]
+    | tuple[FieldDescriptor, ...]
+    | None = None,
 ) -> ResultsQuery[dict[str, int]] | ResultsQuery[tuple[Any, ...]]:
     """Create a new query for shot results.
 
