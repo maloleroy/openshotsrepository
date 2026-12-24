@@ -2,7 +2,8 @@
 
 import os
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import KW_ONLY, dataclass, field
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -14,28 +15,69 @@ from openshots.equivalence import (
     EquivalentProblems,
     parse_mapping,
 )
+from openshots.errors import error_of
 from openshots.ideal import SearchReport
-from openshots.models import Collection, Shot, circuit_fingerprint, circuit_to_hash
+from openshots.keys import KeyTransport, account_of, check_address, origin
+from openshots.models import (
+    Collection,
+    NewKey,
+    Record,
+    Shot,
+    circuit_fingerprint,
+    circuit_to_hash,
+)
 from openshots.runs import Match
 from openshots.samplers import name_of_backend
+
+DEFAULT_URL = "http://localhost:8000"
 
 
 @dataclass
 class OSRClient:
+    """Access to a server: without a key, to the public data only.
+
+    `api_key` is taken from the environment variable `OSR_API_KEY` if it is not given.
+    An empty text means no key. The key is never shown, stored or logged. It is only
+    sent to this server, over https unless the server is this machine.
+    """
+
     base_url: str | None = None
     timeout: float = 30.0
-    _client: httpx.Client | None = None
+    _client: httpx.Client | None = field(default=None, repr=False)
+    _: KW_ONLY
+    api_key: str | None = field(default=None, repr=False)
 
     def __post_init__(self):
-        self.base_url = self.base_url or os.environ.get(
-            "OSR_SERVER_URL", "http://localhost:8000"
-        )
+        configured = os.environ.get("OSR_SERVER_URL", DEFAULT_URL)
+        self.base_url = self.base_url or configured
+        if self.api_key is None and (key := os.environ.get("OSR_API_KEY")):
+            # The key in the environment is that of the server in the environment.
+            if "OSR_SERVER_URL" not in os.environ or (
+                origin(httpx.URL(self.base_url)) == origin(httpx.URL(configured))
+            ):
+                self.api_key = key.strip()
+        self.api_key = self.api_key or None
+        if self.api_key is not None:
+            account_of(self.api_key)
+            check_address(httpx.URL(self.base_url))
+
+    @property
+    def account_id(self) -> str | None:
+        """ID of the account of the API key, or None without a key."""
+        return None if self.api_key is None else account_of(self.api_key)
 
     @property
     def client(self) -> httpx.Client:
         if self._client is None:
+            url = httpx.URL(self.base_url or DEFAULT_URL)
+            transport = None
+            if self.api_key is not None:
+                transport = KeyTransport(lambda: self.api_key, url)
             self._client = httpx.Client(
-                base_url=self.base_url or "http://localhost:8000", timeout=self.timeout
+                base_url=url,
+                timeout=self.timeout,
+                transport=transport,
+                follow_redirects=False,
             )
         return self._client
 
@@ -50,10 +92,83 @@ class OSRClient:
     def __exit__(self, *args):
         self.close()
 
+    def request(self, method: str, path: str, **kwargs) -> httpx.Response:
+        """Send a request, and raise an `OSRError` if the server refuses it."""
+        return self._checked(self.client.request(method, path, **kwargs))
+
+    def _checked(self, response: httpx.Response) -> httpx.Response:
+        if response.is_success:
+            return response
+        hint = ""
+        if response.status_code == 401:
+            hint = ". Give a valid key with api_key= or OSR_API_KEY"
+            if self.api_key is None and os.environ.get("OSR_API_KEY"):
+                hint = (
+                    ". The key in OSR_API_KEY was not sent, because it is for the "
+                    "server in OSR_SERVER_URL: use api_key= for this one"
+                )
+        raise error_of(response, hint)
+
     def _json(self, method: str, path: str, **kwargs):
-        response = self.client.request(method, path, **kwargs)
-        response.raise_for_status()
-        return response.json()
+        return self.request(method, path, **kwargs).json()
+
+    def account(self) -> dict:
+        """Your account: public name, role, and storage used and allowed, in bytes."""
+        return self._json("GET", "/account")
+
+    def list_keys(self) -> list[dict]:
+        """Your API keys, newest first: labels and dates, not the keys themselves."""
+        return self._json("GET", "/keys")["items"]
+
+    def create_key(
+        self, label: str = "", *, expires_at: datetime | None = None
+    ) -> NewKey:
+        """Create an API key for your account. This is the only time it can be read."""
+        time = None if expires_at is None else expires_at.astimezone().isoformat()
+        new = self._json("POST", "/keys", json={"label": label, "expires_at": time})
+        return NewKey(new["id"], label, expires_at, new["key"])
+
+    def revoke_key(self, key_id: str) -> None:
+        """Make one of your keys useless, at once and for good."""
+        self.request("DELETE", f"/keys/{key_id}")
+
+    def my_records(
+        self,
+        *,
+        kind: str | None = None,
+        state: str | None = None,
+        limit: int | None = None,
+    ) -> Iterator[Record]:
+        """List what you stored on the server, newest first.
+
+        `kind` is `collections`, `artifacts` or the name of a resource. `state` says who
+        can read a record, see `Record`.
+        """
+        filters = {"kind": kind, "state": state, "limit": limit}
+        for record in self._pages("/records", filters):
+            yield Record.read(record)
+
+    def record(self, record_id: str) -> Record:
+        """State and contributor of a record of any kind."""
+        return Record.read(self._json("GET", f"/records/{record_id}"))
+
+    def delete_record(self, record_id: str, *, unused: bool = False) -> list[str]:
+        """Delete one of your private records for good, with its content.
+
+        With `unused`, also delete the records that only this one used, such as its
+        circuit. Returns the IDs of what was deleted. Records that others refer to, and
+        public ones, cannot be deleted.
+        """
+        path = f"/records/{record_id}"
+        return self._json("DELETE", path, params={"unused": unused})["deleted"]
+
+    def my_uploads(self) -> Iterator[dict]:
+        """List your uploads that were not finished. They use your storage."""
+        yield from self._pages("/uploads", {})
+
+    def delete_upload(self, upload_id: str) -> None:
+        """Abandon an upload that was not finished."""
+        self.request("DELETE", f"/uploads/{upload_id}")
 
     @staticmethod
     def _headers(idempotency_key):
@@ -79,6 +194,13 @@ class OSRClient:
 
     def get_resource(self, resource: str, resource_id: str) -> dict:
         return self._json("GET", f"/{resource}/{resource_id}")
+
+    def find_resource(self, resource: str, resource_id: str) -> dict | None:
+        """Read a resource, or return None if it was deleted or withdrawn."""
+        response = self.client.get(f"/{resource}/{resource_id}")
+        if response.status_code in (404, 410):
+            return None
+        return self._checked(response).json()
 
     def iter_resources(self, resource: str, **filters):
         yield from self._pages(f"/{resource}", filters)
@@ -126,8 +248,7 @@ class OSRClient:
     def get_artifact(self, artifact_id: str) -> bytes:
         import hashlib
 
-        response = self.client.get(f"/artifacts/{artifact_id}")
-        response.raise_for_status()
+        response = self.request("GET", f"/artifacts/{artifact_id}")
         if hashlib.sha256(response.content).hexdigest() != response.headers.get(
             "X-Content-SHA256"
         ):
@@ -187,12 +308,12 @@ class OSRClient:
         return self._json("GET", f"/uploads/{upload_id}")
 
     def put_chunk(self, upload_id: str, index: int, payload: bytes):
-        response = self.client.put(
+        self.request(
+            "PUT",
             f"/uploads/{upload_id}/chunks/{index}",
             content=payload,
             headers={"Content-Type": "application/vnd.osr.osb1"},
         )
-        response.raise_for_status()
 
     def finalize_upload(
         self, upload_id: str, *, expected_chunks: int | None = None
@@ -211,6 +332,7 @@ class OSRClient:
     ) -> Collection:
         """Upload sorted entries without building a string-keyed histogram.
 
+        The result is private to your account.
         Retrying with the same key verifies each chunk against existing data.
         """
         upload = self.start_upload(metadata, idempotency_key=idempotency_key)
@@ -312,7 +434,7 @@ class OSRClient:
         report: SearchReport | None = None,
         **filters,
     ) -> Iterator[Collection]:
-        """List published results, newest first.
+        """List the public results and your own, newest first.
 
         `match` says how similar to `circuit` the circuit of a result must be. States
         are given in the classical bits of `circuit`: see `Collection.bit_order`. With
@@ -384,7 +506,7 @@ class OSRClient:
         sampler_options: Mapping[str, Any],
         **filters,
     ) -> dict:
-        """Draw shots at random among the published runs of one exact circuit.
+        """Draw shots at random among the public runs of one exact circuit, and yours.
 
         Each call is a separate draw from the same runs: two calls can return the same
         shots. SamplerCache does not use this method.
@@ -403,8 +525,12 @@ class OSRClient:
         )
 
     def health_check(self) -> bool:
+        """Whether the server works. A wrong API key is an error, not a bad server."""
         try:
-            return self.client.get("/health").status_code == 200
+            response = self.client.get("/health")
+            if response.status_code == 401:
+                self._checked(response)
+            return response.status_code == 200
         except httpx.RequestError:
             return False
 

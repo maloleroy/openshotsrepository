@@ -1,4 +1,5 @@
 import hashlib
+import json
 import multiprocessing
 import random
 import sqlite3
@@ -10,7 +11,13 @@ from pathlib import Path
 
 import pytest
 
-from openshots.local import LocalStore, LocalStoreError, UnsavedRuns, default_path
+from openshots.local import (
+    LocalStore,
+    LocalStoreError,
+    UnsavedRuns,
+    _to_row,
+    default_path,
+)
 from openshots.replay import Histogram
 from openshots.runs import Query, Run
 
@@ -118,6 +125,109 @@ def test_runs_of_a_server_are_only_listed_for_it(tmp_path):
     assert store.count() == count
 
 
+def test_private_runs_are_only_listed_for_their_account(tmp_path):
+    store = LocalStore(tmp_path / "runs.sqlite3")
+    url = "https://one"
+    store.add(
+        [
+            make_run("a", server=url, account="first"),
+            make_run("b", server=url),
+            make_run("a", shots=20, server=url, account="second"),
+            make_run("c", server="https://two", account="first"),
+        ]
+    )
+    assert ids(store.find(QUERY)) == []
+    assert ids(store.find(QUERY, url)) == ["b"]
+    assert ids(store.find(QUERY, url, "first")) == ["a", "b"]
+    assert ids(store.find(QUERY, url, "second")) == ["b", "a"]
+    assert ids(store.find(QUERY, None, "first")) == []
+    shots = [store.histogram(run).shots for run in store.find(QUERY, url, "second")]
+    assert shots == [10, 20]
+
+
+VERSION_1 = """
+CREATE TABLE runs (
+    seq INTEGER PRIMARY KEY, batch INTEGER NOT NULL, id TEXT NOT NULL, server TEXT,
+    backend TEXT NOT NULL, width INTEGER NOT NULL, options TEXT NOT NULL,
+    exact TEXT NOT NULL, physical TEXT, outputs TEXT, shots INTEGER NOT NULL,
+    executed_from TEXT, executed_to TEXT, calibration_id TEXT, details TEXT NOT NULL,
+    histogram_sha256 TEXT NOT NULL, sha256 TEXT NOT NULL
+);
+CREATE TABLE histograms (
+    seq INTEGER PRIMARY KEY REFERENCES runs(seq), states BLOB NOT NULL,
+    counts BLOB NOT NULL
+);
+CREATE TABLE forms (sha256 TEXT PRIMARY KEY, text TEXT NOT NULL);
+CREATE UNIQUE INDEX runs_id ON runs(id, COALESCE(server, ''));
+CREATE INDEX runs_exact ON runs(exact, backend);
+CREATE INDEX runs_physical ON runs(physical, backend);
+PRAGMA application_id = 1330860593;
+PRAGMA user_version = 1;
+"""
+
+
+def old_store(path: Path, runs: list[tuple[Run, Histogram]]) -> LocalStore:
+    """A file as the version before accounts wrote it."""
+    with sqlite3.connect(path) as database:
+        database.executescript(VERSION_1)
+        for seq, (run, histogram) in enumerate(runs, 1):
+            states, counts = histogram.states.tobytes(), histogram.counts.tobytes()
+            *row, _ = _to_row(run, hashlib.sha256(states + counts).hexdigest())
+            sha256 = hashlib.sha256(json.dumps(row).encode()).hexdigest()
+            values = (seq, *row, sha256)
+            marks = ", ".join("?" * len(values))
+            database.execute(f"INSERT INTO runs VALUES ({marks})", values)
+            database.execute(
+                "INSERT INTO histograms VALUES (?, ?, ?)", (seq, states, counts)
+            )
+    database.close()
+    return LocalStore(path)
+
+
+def test_files_of_the_version_before_accounts_are_upgraded(tmp_path):
+    path = tmp_path / "runs.sqlite3"
+    runs = [
+        make_run("a"),
+        make_run("b", server="https://one"),
+        make_run("c", server="https://me:password@two"),
+        make_run("d", server="https://me:password@one"),
+        make_run("d", server="https://one"),
+    ]
+    store = old_store(path, runs)
+    assert ids(store.find(QUERY)) == ["a"]
+    assert ids(LocalStore(path).find(QUERY, "https://one", "x")) == ["a", "b", "d"]
+    assert ids(store.find(QUERY, "https://two")) == ["a", "c"]
+    for run in store.find(QUERY, "https://two"):
+        assert store.histogram(run).to_counts() == {0: 9, 5: 1}
+    # Only a copy that exists under both addresses keeps the old one.
+    with sqlite3.connect(path) as database:
+        servers = database.execute("SELECT server FROM runs ORDER BY seq").fetchall()
+        assert database.execute("PRAGMA user_version").fetchone() == (2,)
+    database.close()
+    assert [server for (server,) in servers[:3]] == [None, "https://one", "https://two"]
+    # It works like a new file.
+    store.add([make_run("b", server="https://one", account="x")])
+    assert store.count() == 6
+
+    damaged = old_store(tmp_path / "damaged.sqlite3", runs)
+    with sqlite3.connect(damaged.path) as database:
+        database.execute("UPDATE runs SET shots = 11 WHERE id = 'c'")
+    database.close()
+    before = damaged.path.read_bytes()
+    with pytest.raises(LocalStoreError, match="checksum"):
+        damaged.find(QUERY)
+    assert damaged.path.read_bytes() == before
+
+
+def test_several_processes_can_upgrade_the_same_file(tmp_path):
+    path = tmp_path / "runs.sqlite3"
+    old_store(path, [make_run(str(i)) for i in range(200)])
+    with ProcessPoolExecutor(4, multiprocessing.get_context("spawn")) as pool:
+        counted = list(pool.map(LocalStore.count, [LocalStore(path)] * 8))
+    assert counted == [200] * 8
+    assert len(LocalStore(path).find(QUERY)) == 200
+
+
 def test_only_the_user_can_read_the_file(tmp_path):
     store = LocalStore(tmp_path / "caches" / "runs.sqlite3")
     store.add([make_run("a")])
@@ -158,7 +268,7 @@ def test_newer_and_foreign_files_are_refused_and_left_alone(tmp_path):
     newer = LocalStore(tmp_path / "newer.sqlite3")
     newer.add([make_run("a")])
     with sqlite3.connect(newer.path) as database:
-        database.execute("PRAGMA user_version = 2")
+        database.execute("PRAGMA user_version = 3")
     database.close()
     foreign = LocalStore(tmp_path / "foreign.sqlite3")
     with sqlite3.connect(foreign.path) as database:
@@ -167,7 +277,7 @@ def test_newer_and_foreign_files_are_refused_and_left_alone(tmp_path):
     text = LocalStore(tmp_path / "thesis.txt")
     text.path.write_text("not a database, but long enough to look like one " * 100)
     for store, message in (
-        (newer, "version 2 of the cache format"),
+        (newer, "version 3 of the cache format"),
         (foreign, "not an openshots cache"),
         (text, "is damaged"),
     ):

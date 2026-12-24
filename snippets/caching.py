@@ -26,13 +26,13 @@ def repeat(qiskit_sampler, qc: QuantumCircuit, *, times: int, shots: int = 1024)
     return [sampler.run(qc, shots=shots).result() for _ in range(times)]
 
 
-def run_shared(qiskit_sampler, qc: QuantumCircuit, server: str, *, publish=False):
-    """Use the results of a server as well, and make new ones public if asked.
+def run_shared(qiskit_sampler, qc: QuantumCircuit, server: str, *, upload=False):
+    """Use the results of a server as well, and store new ones there if asked.
 
-    Results from a server are as trustworthy as the people who can publish on it.
-    Publishing cannot be undone.
+    The server gives the public results, which are as trustworthy as their contributors,
+    and those of your account if OSR_API_KEY holds its key. What you upload is private.
     """
     with osr.OSRClient(server) as client:
-        sampler = osr.SamplerCache(qiskit_sampler, client, publish=publish)
+        sampler = osr.SamplerCache(qiskit_sampler, client, upload=upload)
         result = sampler.run(qc).result()
     return result, result[0].metadata.get("osr")  # None if it was just measured

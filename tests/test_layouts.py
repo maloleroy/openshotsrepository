@@ -181,7 +181,7 @@ def test_a_cache_that_stores_nothing_writes_nothing(tmp_path):
     server = FakeServer()
     qc, other = circuit(FIRST, [10]), circuit(FIRST[::-1], [10])
     publisher = LocalStore(tmp_path / "publisher" / "runs.sqlite3")
-    job = cache(Device(), server.client(), publish=True, store=publisher).run(
+    job = cache(Device(), server.client(), upload=True, store=publisher).run(
         qc, shots=300
     )
     expected = by_qubit(counts(qc, job), FIRST)
@@ -205,7 +205,7 @@ def test_a_cache_that_stores_nothing_only_reads_its_file(match, empty, tmp_path)
     server = FakeServer()
     qc, other = circuit(FIRST, [10]), circuit(FIRST[::-1], [10])
     publisher = LocalStore(tmp_path / "publisher.sqlite3")
-    cache(Device(), server.client(), publish=True, store=publisher).run(
+    cache(Device(), server.client(), upload=True, store=publisher).run(
         qc, shots=100
     ).result()
     store = LocalStore(tmp_path / "mine" / "runs.sqlite3")
@@ -225,7 +225,7 @@ def test_a_cache_that_stores_nothing_only_reads_its_file(match, empty, tmp_path)
         runs = job.result()[0].metadata["osr"]["runs"][0]
         servers += [run["server"] for run in runs]
     # The file is used first, then the server, and nothing twice.
-    assert servers == ([] if empty else [None]) + ["http://fake"]
+    assert servers == ([] if empty else [None]) + ["https://fake"]
     assert not sampler.run(other, shots=1).from_cache
     assert before == (store.path.read_bytes(), store.path.stat().st_mtime_ns)
     assert [path.name for path in store.path.parent.iterdir()] == ["runs.sqlite3"]
@@ -248,7 +248,7 @@ def test_a_cache_that_stores_nothing_compares_what_it_keeps(tmp_path):
     same.barrier()  # another physical form, but the same results on a perfect machine
     same.compose(qc, inplace=True)
     publisher = LocalStore(tmp_path / "publisher.sqlite3")
-    settings: dict[str, Any] = {"publish": True, "store": publisher}
+    settings: dict[str, Any] = {"upload": True, "store": publisher}
     cache(Device(), server.client(), **settings).run(same, shots=100).result()
     store = LocalStore(tmp_path / "mine" / "runs.sqlite3")
     settings = {"auto_store": False, "store": store, "match": "ideal"}
@@ -493,7 +493,7 @@ def test_exact_circuits_have_their_bits_at_the_same_places(kind, tmp_path):
     for exact in (None, server.client()):
         store = LocalStore(tmp_path / f"{exact is None}.sqlite3")
         sampler = cache(
-            Device(), exact, store=store, match="exact", publish=exact is not None
+            Device(), exact, store=store, match="exact", upload=exact is not None
         )
         assert sampler.run(plain, shots=50).result()[0].data.c.get_counts() == {
             "001": 50

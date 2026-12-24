@@ -16,12 +16,13 @@ from typing import Any
 
 import numpy as np
 
+from openshots.keys import without_password
 from openshots.replay import Histogram
 from openshots.runs import Outputs, Query, Run
 
 PATH_VARIABLE = "OSR_CACHE_PATH"
 APPLICATION_ID = 0x4F535231  # "OSR1", stored in the header of the file
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 BUSY_TIMEOUT = 60.0  # seconds to wait for other processes
 FIRST_UNSAVED_BATCH = 1 << 62  # after all the batches of a file
 _CREATION = threading.Lock()
@@ -32,6 +33,7 @@ SCHEMA = (
         batch INTEGER NOT NULL,
         id TEXT NOT NULL,
         server TEXT,
+        account TEXT,
         backend TEXT NOT NULL,
         width INTEGER NOT NULL,
         options TEXT NOT NULL,
@@ -52,14 +54,17 @@ SCHEMA = (
         counts BLOB NOT NULL
     )""",
     "CREATE TABLE forms (sha256 TEXT PRIMARY KEY, text TEXT NOT NULL)",
-    "CREATE UNIQUE INDEX runs_id ON runs(id, COALESCE(server, ''))",
+    "CREATE UNIQUE INDEX runs_id ON runs"
+    "(id, COALESCE(server, ''), COALESCE(account, ''))",
     "CREATE INDEX runs_exact ON runs(exact, backend)",
     "CREATE INDEX runs_physical ON runs(physical, backend)",
 )
-COLUMNS = (
+OLD_COLUMNS = (
     "batch, id, server, backend, width, options, exact, physical, outputs, shots, "
     "executed_from, executed_to, calibration_id, details, histogram_sha256"
 )
+"""Those of version 1, from before accounts existed."""
+COLUMNS = f"{OLD_COLUMNS}, account"
 
 
 class LocalStoreError(RuntimeError):
@@ -148,10 +153,13 @@ class LocalStore:
                     )
             database.execute("COMMIT")
 
-    def find(self, query: Query, server: str | None = None) -> list[Run]:
+    def find(
+        self, query: Query, server: str | None = None, account: str | None = None
+    ) -> list[Run]:
         """Runs accepted by a query, by order of addition.
 
-        Those that came from a server are only listed if it is the given one.
+        Those that came from a server are only listed if it is the given one, and if
+        they were public or private to the given account.
         """
         sql = f"SELECT {COLUMNS}, sha256 FROM runs WHERE backend = ? AND width = ?"
         values: list[Any] = [query.backend, query.width]
@@ -168,7 +176,11 @@ class LocalStore:
             if _row_sha(row) != sha256:
                 raise self._damaged("a run does not have its checksum")
             run = _from_row(row)
-            if run.server in (None, server) and query.accepts(run):
+            if (
+                run.server in (None, server)
+                and run.account in (None, account)
+                and query.accepts(run)
+            ):
                 found.setdefault(run.id, run)
         return list(found.values())
 
@@ -176,8 +188,8 @@ class LocalStore:
         with self._open() as database:
             row = database.execute(
                 "SELECT states, counts, histogram_sha256 FROM runs JOIN histograms "
-                "USING (seq) WHERE id = ? AND server IS ?",
-                (run.id, run.server),
+                "USING (seq) WHERE id = ? AND server IS ? AND account IS ?",
+                (run.id, run.server, run.account),
             ).fetchone()
         if row is None:
             raise LocalStoreError(
@@ -277,7 +289,7 @@ class LocalStore:
         application, version = database.execute(header).fetchone()
         if application != APPLICATION_ID:
             raise LocalStoreError(f"{self.path} is not an openshots cache")
-        if version != SCHEMA_VERSION:
+        if version not in (1, SCHEMA_VERSION):
             raise LocalStoreError(
                 f"{self.path} has version {version} of the cache format, but this "
                 f"version of openshots reads version {SCHEMA_VERSION}. Upgrade "
@@ -289,6 +301,35 @@ class LocalStore:
             if report != "ok":
                 raise self._damaged(report)
             self._checked.append(True)
+        if version == 1:
+            self._upgrade(database)
+
+    def _upgrade(self, database: sqlite3.Connection) -> None:
+        """Add the accounts to a file of version 1. All its runs were public."""
+        database.execute("BEGIN IMMEDIATE")
+        version = database.execute("PRAGMA user_version").fetchone()[0]
+        # Another process may have done it in the meantime.
+        if version == 1:
+            old = f"SELECT seq, {OLD_COLUMNS}, sha256 FROM runs"
+            rows = database.execute(old).fetchall()
+            database.execute("ALTER TABLE runs ADD COLUMN account TEXT")
+            known = {(row[2], row[3]) for row in rows}
+            for seq, *row, sha256 in rows:
+                if _row_sha(row) != sha256:
+                    raise self._damaged("a run does not have its checksum")
+                # Version 1 kept the password that an address can have.
+                address = row[2] and without_password(row[2])
+                if (row[1], address) not in known:
+                    known.add((row[1], address))
+                    row[2] = address
+                database.execute(
+                    "UPDATE runs SET server = ?, sha256 = ? WHERE seq = ?",
+                    (row[2], _row_sha([*row, None]), seq),
+                )
+            database.execute("DROP INDEX runs_id")
+            database.execute(next(s for s in SCHEMA if "INDEX runs_id" in s))
+            database.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        database.execute("COMMIT")
 
 
 @dataclass
@@ -308,8 +349,10 @@ class UnsavedRuns:
             self._unsaved.setdefault(run.id, (replace(run, batch=batch), histogram))
         self._forms.update({_sha(form): form for form in forms})
 
-    def find(self, query: Query, server: str | None = None) -> list[Run]:
-        found = {run.id: run for run in self.store.find(query, server)}
+    def find(
+        self, query: Query, server: str | None = None, account: str | None = None
+    ) -> list[Run]:
+        found = {run.id: run for run in self.store.find(query, server, account)}
         for run, _ in self._unsaved.values():
             if query.accepts(run):
                 found.setdefault(run.id, run)
@@ -352,12 +395,13 @@ def _to_row(run: Run, histogram_sha256: str) -> tuple[Any, ...]:
         run.calibration_id,
         json.dumps(run.details),
         histogram_sha256,
+        run.account,
     )
 
 
 def _from_row(row: Sequence[Any]) -> Run:
     batch, id, server, backend, width, options, exact, physical, outputs = row[:9]
-    shots, executed_from, executed_to, calibration_id, details, _ = row[9:]
+    shots, executed_from, executed_to, calibration_id, details, _, account = row[9:]
     return Run(
         id=id,
         backend=backend,
@@ -368,6 +412,7 @@ def _from_row(row: Sequence[Any]) -> Run:
         outputs=None if outputs is None else parse_outputs(json.loads(outputs)),
         shots=shots,
         server=server,
+        account=account,
         executed_from=executed_from and datetime.fromisoformat(executed_from),
         executed_to=executed_to and datetime.fromisoformat(executed_to),
         calibration_id=calibration_id,

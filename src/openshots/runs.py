@@ -39,6 +39,9 @@ class Run:
     shots: int
     server: str | None = None
     """URL of the server that provided the run. None if it was measured here."""
+    account: str | None = None
+    """ID of the only account that can read the run on the server. None if the run was
+    public, or was measured here."""
     executed_from: datetime | None = None
     executed_to: datetime | None = None
     """The run was executed between these times."""
