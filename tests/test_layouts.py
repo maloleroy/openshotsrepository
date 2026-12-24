@@ -15,8 +15,9 @@ from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
 
 from openshots import SearchReport, fields, ideal, layouts, results, results_int, search
 from openshots.circuits import physical_form
+from openshots.local import LocalStore
 from openshots.models import Shot
-from tests.stand_ins import Device, FakeServer, counts
+from tests.stand_ins import Device, FakeServer, cache, counts
 
 type Places = list[int | None]
 """For each classical bit, the qubit measured into it."""
@@ -170,6 +171,60 @@ def test_each_level_includes_the_previous_one():
             found[match] = {collection.id for collection in listed}
         assert len(found["exact"]) == 1
         assert found["exact"] < found["physical"] == found["ideal"]
+
+
+def test_a_cache_that_stores_nothing_writes_nothing(tmp_path):
+    server = FakeServer()
+    qc, other = circuit(FIRST, [10]), circuit(FIRST[::-1], [10])
+    publisher = LocalStore(tmp_path / "publisher" / "runs.sqlite3")
+    job = cache(Device(), server.client(), publish=True, store=publisher).run(
+        qc, shots=300
+    )
+    expected = by_qubit(counts(qc, job), FIRST)
+    store = LocalStore(tmp_path / "mine" / "runs.sqlite3")
+    device = Device()
+    sampler = cache(device, server.client(), auto_store=False, store=store)
+    received = Counter()
+    for each, places in ((qc, FIRST), (other, FIRST[::-1]), (qc, FIRST)):
+        job = sampler.run(each, shots=100)
+        assert job.from_cache
+        received.update(by_qubit(counts(each, job), places))
+    # Three disjoint parts of the published run, in the bits of each circuit.
+    assert received == expected
+    assert not sampler.run(qc, shots=1).from_cache
+    assert not store.path.parent.exists()
+
+
+@pytest.mark.parametrize("match", ["physical", "ideal"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_a_cache_that_stores_nothing_only_reads_its_file(match, empty, tmp_path):
+    server = FakeServer()
+    qc, other = circuit(FIRST, [10]), circuit(FIRST[::-1], [10])
+    publisher = LocalStore(tmp_path / "publisher.sqlite3")
+    cache(Device(), server.client(), publish=True, store=publisher).run(
+        qc, shots=100
+    ).result()
+    store = LocalStore(tmp_path / "mine" / "runs.sqlite3")
+    if empty:
+        store.path.parent.mkdir()
+        store.path.touch(0o600)
+    else:
+        cache(Device(seed=1), store=store).run(qc, shots=100).result()
+    before = store.path.read_bytes(), store.path.stat().st_mtime_ns
+    sampler = cache(
+        Device(), server.client(), auto_store=False, store=store, match=match
+    )
+    servers = []
+    for _ in range(1 if empty else 2):
+        job = sampler.run(other, shots=100)
+        assert job.from_cache
+        runs = job.result()[0].metadata["osr"]["runs"][0]
+        servers += [run["server"] for run in runs]
+    # The file is used first, then the server, and nothing twice.
+    assert servers == ([] if empty else [None]) + ["http://fake"]
+    assert not sampler.run(other, shots=1).from_cache
+    assert before == (store.path.read_bytes(), store.path.stat().st_mtime_ns)
+    assert [path.name for path in store.path.parent.iterdir()] == ["runs.sqlite3"]
 
 
 def test_the_circuits_used_here_have_one_physical_form():

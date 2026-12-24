@@ -73,7 +73,9 @@ The wrapper supports V2 PUB batches, parameter sweeps and classical registers, p
 | `SamplerCache(sampler)` | this machine | this machine |
 | `SamplerCache(sampler, client)` | this machine, then the server of `client` | this machine |
 | `SamplerCache(sampler, client, publish=True)` | this machine, then the server | this machine, and **publicly on the server, for good** |
-| `auto_store=False` with any of these | the same | not on this machine |
+| `auto_store=False` with any of these | the same | nothing on this machine |
+
+With `auto_store=False`, the local file is read if it exists, and never written. The runs received from a server stay in memory as long as the object, so that no shot is returned twice. **A replay then depends on the server**: it must answer, and runs published in the meantime can change which shots you get.
 
 Without `client`, no server is contacted, whatever `OSR_SERVER_URL` says: even a lookup tells a server which circuits you are working on. A lookup on a server sends the hash of the circuit, the backend, the sampler options and the width.
 
@@ -134,7 +136,7 @@ job.result()[0].metadata["osr"]
 
 ### Results from a server
 
-The client checks that the circuit has the hash that was asked for, that backend, options and width are the same, and that the counts match their checksums and total. Records that fail are skipped, and a server that does not answer only causes a warning. Runs that are used are copied to the local store, so that a replay does not depend on the server. They are only used again by objects that are given the same server. A correction published later does not reach these copies: call `store.clear()` to forget them.
+The client checks that the circuit has the hash that was asked for, that backend, options and width are the same, and that the counts match their checksums and total. Records that fail are skipped, and a server that does not answer only causes a warning. Runs that are used are copied to the local store, unless `auto_store=False`, so that a replay does not depend on the server. They are only used again by objects that are given the same server. A correction published later does not reach these copies: call `store.clear()` to forget them.
 
 **These checks cannot tell whether a result was really measured. Results from a server are as trustworthy as the people who can publish there.** Today, anyone who can reach a server can publish on it.
 

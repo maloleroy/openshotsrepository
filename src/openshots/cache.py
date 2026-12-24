@@ -29,7 +29,7 @@ from openshots.circuits import PhysicalForm, physical_form
 from openshots.client import OSRClient
 from openshots.ideal import Comparison, Memory, Verdict, ideal_form
 from openshots.layouts import bit_order, move_shots, pack, unpack
-from openshots.local import LocalStore
+from openshots.local import LocalStore, UnsavedRuns
 from openshots.models import circuit_to_hash
 from openshots.replay import Histogram, Slice, draw, plan
 from openshots.runs import Match, Query, Run, RunSource
@@ -180,7 +180,7 @@ class SamplerCache:
     sampler: SamplerLike
     client: OSRClient | None = None
     auto_store: bool = True
-    """Keep new results in the local store."""
+    """Keep new results, and copies of those of a server, in the local store."""
     _backend_name: str | None = None
     executed_after: str | None = None
     executed_before: str | None = None
@@ -200,6 +200,8 @@ class SamplerCache:
     publish: bool = False
     """Publish new results on the server of `client`. This cannot be undone."""
     store: LocalStore = field(default_factory=LocalStore)
+    _runs: UnsavedRuns = field(init=False, repr=False)
+    """The local store, with the runs that `auto_store=False` keeps out of it."""
     _server: ServerRuns | None = field(default=None, init=False, repr=False)
     _after: datetime | None = field(default=None, init=False, repr=False)
     _before: datetime | None = field(default=None, init=False, repr=False)
@@ -216,6 +218,7 @@ class SamplerCache:
             raise ValueError(f"match must be one of {get_args(Match.__value__)}")
         if self.publish and self.client is None:
             raise ValueError("publish=True needs a client: which server to publish on?")
+        self._runs = UnsavedRuns(self.store)
         if self.client is not None:
             self._server = ServerRuns(self.client)
         # Reject invalid settings now rather than at the first call.
@@ -475,7 +478,7 @@ class SamplerCache:
     def _stored(self, point: Point) -> list[Run]:
         server = None if self._server is None else self._server.url
         return list(
-            self._matching(point, self.store.find(point.query, server), self.store)
+            self._matching(point, self._runs.find(point.query, server), self._runs)
         )
 
     def _matching(
@@ -487,7 +490,7 @@ class SamplerCache:
             return
         comparison = Comparison(point.form or ideal_form(point.circuit), self._memory)
         for run in runs:
-            if comparison.full and source is not self.store:
+            if comparison.full and source is not self._runs:
                 return
 
             def load(run: Run = run) -> PhysicalForm | None:
@@ -520,10 +523,10 @@ class SamplerCache:
         pools: Mapping[str, Sequence[Run]],
         needed: Mapping[str, int],
     ) -> bool:
-        """Copy the missing runs from the server to the local store, if it has enough.
+        """Copy the missing runs from the server, if it has enough.
 
-        The copies fix the order in which these runs are used, so that a script can be
-        replayed whatever is published later, and without contacting the server.
+        The copies fix the order in which these runs are used. In the local store, they
+        let a script be replayed whatever is published later, and without the server.
         """
         missing: dict[str, Run] = {}
         unused: dict[str, int] = {}
@@ -550,7 +553,8 @@ class SamplerCache:
             log.warning("OSR could not use the server %s: %s", server.url, error)
             return False
         forms = [server.form(run) for run in missing.values()]
-        self.store.add(
+        copies = self.store if self.auto_store else self._runs
+        copies.add(
             list(zip(missing.values(), histograms, strict=True)),
             [form for form in forms if form is not None],
         )
@@ -559,7 +563,7 @@ class SamplerCache:
     def _answer(self, point: Point, slices: Sequence[Slice[Run]]) -> Answer:
         parts = []
         for part in slices:
-            histogram = self.store.histogram(part.run)
+            histogram = self._runs.histogram(part.run)
             shots = draw(histogram, part.run.id, part.start, part.stop)
             if point.form is not None and part.run.physical == point.form.hash:
                 order = bit_order(part.run.outputs or (), point.form.outputs)

@@ -23,6 +23,7 @@ PATH_VARIABLE = "OSR_CACHE_PATH"
 APPLICATION_ID = 0x4F535231  # "OSR1", stored in the header of the file
 SCHEMA_VERSION = 1
 BUSY_TIMEOUT = 60.0  # seconds to wait for other processes
+FIRST_UNSAVED_BATCH = 1 << 62  # after all the batches of a file
 _CREATION = threading.Lock()
 
 SCHEMA = (
@@ -97,14 +98,14 @@ class LocalStore:
 
     def count(self) -> int:
         """Number of stored runs."""
-        if not self.path.exists():
+        if self._is_empty():
             return 0
         with self._open() as database:
             return database.execute("SELECT count(*) FROM runs").fetchone()[0]
 
     def clear(self) -> None:
         """Remove every run. The space on disk is freed."""
-        if not self.path.exists():
+        if self._is_empty():
             return
         with self._open() as database:
             database.execute("BEGIN IMMEDIATE")
@@ -158,7 +159,7 @@ class LocalStore:
             if value is not None:
                 sql += f" AND {column} = ?"
                 values.append(value)
-        if not self.path.exists():
+        if self._is_empty():
             return []
         with self._open() as database:
             rows = database.execute(f"{sql} ORDER BY seq", values).fetchall()
@@ -204,6 +205,10 @@ class LocalStore:
         if _sha(row[0]) != run.physical:
             raise self._damaged("a circuit does not have its checksum")
         return row[0]
+
+    def _is_empty(self) -> bool:
+        """Whether there is nothing to read. Opening the file would then write to it."""
+        return not self.path.exists() or self.path.stat().st_size == 0
 
     def _damaged(self, reason: str) -> LocalStoreError:
         return LocalStoreError(
@@ -284,6 +289,41 @@ class LocalStore:
             if report != "ok":
                 raise self._damaged(report)
             self._checked.append(True)
+
+
+@dataclass
+class UnsavedRuns:
+    """A local store that is only read, and more runs that are kept in memory."""
+
+    store: LocalStore
+    _unsaved: dict[str, tuple[Run, Histogram]] = field(default_factory=dict)
+    _forms: dict[str, str] = field(default_factory=dict)
+
+    def add(
+        self, runs: Sequence[tuple[Run, Histogram]], forms: Sequence[str] = ()
+    ) -> None:
+        """Keep runs as one batch, which comes after all those of the store."""
+        batch = FIRST_UNSAVED_BATCH + len(self._unsaved)
+        for run, histogram in runs:
+            self._unsaved.setdefault(run.id, (replace(run, batch=batch), histogram))
+        self._forms.update({_sha(form): form for form in forms})
+
+    def find(self, query: Query, server: str | None = None) -> list[Run]:
+        found = {run.id: run for run in self.store.find(query, server)}
+        for run, _ in self._unsaved.values():
+            if query.accepts(run):
+                found.setdefault(run.id, run)
+        return list(found.values())
+
+    def histogram(self, run: Run) -> Histogram:
+        if run.batch >= FIRST_UNSAVED_BATCH:
+            return self._unsaved[run.id][1]
+        return self.store.histogram(run)
+
+    def form(self, run: Run) -> str | None:
+        if run.batch >= FIRST_UNSAVED_BATCH:
+            return self._forms.get(run.physical or "")
+        return self.store.form(run)
 
 
 def _sha(content: bytes | str) -> str:
