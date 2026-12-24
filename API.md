@@ -203,7 +203,7 @@ The physical form is a text, hashed with SHA-256 (`osr-physical-v1`): a line `os
 - Searches with `match="physical"` or `"ideal"` return counts in the bits of the circuit that is given.
 - SamplerCache used the server of `OSR_SERVER_URL` by default, and published every new result. It now works on this machine only. Give `client` to look up on a server, and `publish=True` as well to publish.
 - `auto_store` only controls the local store.
-- Sampler options are part of the match. Results published until now have no recorded options: they can be searched, but are not reused. `sample_cache` requires `sampler_options`.
+- Sampler options are part of the match. Results published until now have no recorded options: they can be searched, but are not reused. `sample_cache` requires `sampler_options`, and draws from one exact circuit.
 - Repeated requests return new shots, then run the sampler. They returned the same shots.
 - Samplers whose options or kind of backend cannot be read are not reused any more, unless you declare them.
 - Inconsistent data from a server is skipped with a warning. It raised an error.

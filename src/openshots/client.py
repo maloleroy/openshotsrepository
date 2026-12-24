@@ -381,12 +381,11 @@ class OSRClient:
         backend: str,
         n_qubits: int,
         shots: int,
+        circuit_hash: str,
         sampler_options: Mapping[str, Any],
-        circuit_hash: str | None = None,
-        physical_hash: str | None = None,
         **filters,
     ) -> dict:
-        """Draw shots at random among the published runs of a circuit.
+        """Draw shots at random among the published runs of one exact circuit.
 
         Each call is a separate draw from the same runs: two calls can return the same
         shots. SamplerCache does not use this method.
@@ -397,7 +396,6 @@ class OSRClient:
             json={
                 "backend": backend,
                 "circuit_hash": circuit_hash,
-                "physical_hash": physical_hash,
                 "n_qubits": n_qubits,
                 "shots": shots,
                 "sampler_options": sampler_options,
