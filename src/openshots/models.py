@@ -27,8 +27,9 @@ class Record:
     kind: str
     """`collections`, `artifacts`, or the name of a resource."""
     state: str | None
-    """Who can read it: only its contributor if it is `private`, the moderators as well if
-    it is `pending`, and everyone if it is `public`."""
+    """Who can read it: only its contributor if it is `private`, everyone if it is
+    `public`. If it is `pending`, it will be public once it is approved, and only the
+    moderators who review it can read it as well."""
     contributor: str | None
     """Public name of the account that stored it."""
     published_at: datetime | None

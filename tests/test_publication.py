@@ -46,6 +46,7 @@ REQUEST = {
     "id": "request-1",
     "state": "pending",
     "contributor": "Ada",
+    "automatic": False,
     "note": "Bell states",
     "created_at": DATE,
     "decided_at": None,
@@ -117,6 +118,28 @@ def test_a_moderator_approves_what_they_read(client, httpx_mock):
     assert approved.decided_at is not None
     body = json.loads(httpx_mock.get_requests()[-1].content)
     assert body == {"digest": "e" * 64, "reason": None}
+
+
+def test_pending_requests_include_the_new_uploads(client, httpx_mock):
+    url = f"{SERVER}/moderation/requests"
+    httpx_mock.add_response(method="POST", url=url, json={"requests": ["request-1"]})
+    page = {"items": [{**REQUEST, "automatic": True}], "next_cursor": None}
+    for state in ("pending", "approved"):
+        httpx_mock.add_response(
+            method="GET", url=f"{url}?state={state}&limit=100", json=page
+        )
+    assert [found.id for found in client.submitted_publications()] == ["request-1"]
+    assert len(list(client.submitted_publications(state="approved"))) == 1
+    methods = [request.method for request in httpx_mock.get_requests()]
+    assert methods == ["POST", "GET", "GET"]
+
+
+def test_a_contributor_can_keep_uploads_private(client, httpx_mock):
+    url = f"{SERVER}/publications/keep-private"
+    httpx_mock.add_response(url=url, json={"kept_private": ["id-1", "id-2"]})
+    assert client.keep_private(iter(["id-1"])) == ["id-1", "id-2"]
+    sent = json.loads(httpx_mock.get_requests()[0].content)
+    assert sent == {"records": ["id-1"]}
 
 
 def test_records_and_uploads_of_an_account(client, httpx_mock):

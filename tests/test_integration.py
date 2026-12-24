@@ -74,6 +74,12 @@ def anonymous():
         yield client
 
 
+def approve_uploads(moderator: OSRClient) -> None:
+    """Decide about all that the other tests uploaded."""
+    for found in moderator.submitted_publications():
+        moderator.approve(moderator.review(found.id))
+
+
 class TestIntegration:
     def test_health_check(self, client):
         assert client.health_check() is True
@@ -205,7 +211,7 @@ def test_uploaded_runs_can_be_reused_at_once_by_their_account_only(
     uploaded = list(client.iter_collections(backend=name))
     assert len(uploaded) == 2
     assert {c.metadata["result_kind"] for c in uploaded} == {"hardware_counts"}
-    assert {c.state for c in uploaded} == {"private"}
+    assert {c.state for c in uploaded} == {"pending"}
     assert {c.contributor for c in uploaded} == {client.account()["name"]}
 
     received = user("c").run(bell(1.0), shots=300)
@@ -213,7 +219,7 @@ def test_uploaded_runs_can_be_reused_at_once_by_their_account_only(
     assert counts(bell(1.0), received) == counts(bell(1.0), job)
     origin = received.result()[0].metadata["osr"]
     assert origin["collection_ids"][0][0] in {c.id for c in uploaded}
-    assert origin["runs"][0][0]["state"] == "private"
+    assert origin["runs"][0][0]["state"] == "pending"
 
     # Nobody else is told that they exist, not even with the local file of this user.
     for number, stranger in enumerate((other, moderator, anonymous)):
@@ -468,7 +474,7 @@ def test_deletion_and_quota(client, other):
     name = f"device-{uuid4()}"
     shot = client.store_shot({"00": 1}, backend=name, circuit=bell(1.0), n_qubits=2)
     circuit_id = shot.metadata.provenance["circuit_id"]
-    assert shot.metadata.state == "private"
+    assert shot.metadata.state == "pending"
     assert client.account()["used_bytes"] > before
     listed = [record.id for record in client.my_records(kind="collections", limit=1)]
     assert listed == [shot.id]
@@ -519,6 +525,7 @@ def test_publication_with_two_users_and_a_moderator(
     client, other, moderator, anonymous, tmp_path
 ):
     """From a private run to a public one that everyone reuses, then to its withdrawal."""
+    approve_uploads(moderator)
     name = f"device-{uuid4()}"
     others = {"other": other, "moderator": moderator, "anonymous": anonymous}
 
@@ -534,7 +541,8 @@ def test_publication_with_two_users_and_a_moderator(
             if user(f"{person} {attempt}", by).run(bell(1.0), shots=1).from_cache
         }
 
-    job = user("owner", client, upload=True).run([bell(1.0), folded(1.0)], shots=300)
+    owner = user("owner", client, upload=True, private=True)
+    job = owner.run([bell(1.0), folded(1.0)], shots=300)
     job.result()
     first, second = client.iter_collections(backend=name)
     assert reused("private") == set()
@@ -628,7 +636,9 @@ def test_publication_with_two_users_and_a_moderator(
 
 def test_rejected_and_withdrawn_requests(client, moderator):
     name = f"device-{uuid4()}"
-    shot = client.store_shot({"00": 1}, backend=name, circuit_hash="a" * 64, n_qubits=2)
+    shot = client.store_shot(
+        {"00": 1}, backend=name, circuit_hash="a" * 64, n_qubits=2, private=True
+    )
     consent = {"licence": "CC-BY-4.0", "confirms_rights": True}
     request = client.request_publication(
         client.preview_publication([shot.id]), **consent

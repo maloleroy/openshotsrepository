@@ -174,8 +174,9 @@ class SamplerCache:
     Results are kept in a private file on this machine, and nothing is sent anywhere.
     With `client`, the runs of that server are used too, once they are checked: your
     own, if the client has an API key, and the public ones, which are as trustworthy as
-    their contributors. With `upload` as well, new results are stored on the server,
-    where they are private to your account.
+    their contributors. With `upload` as well, new results are stored on the server. You
+    can use them there at once, and everyone can once a moderator has approved them,
+    unless `private` is set.
 
     An object never hands out a shot twice: asking again for the same circuit gives
     other shots, from the sampler once the stored ones are used up. A new object starts
@@ -203,8 +204,11 @@ class SamplerCache:
     """Options of a sampler that openshots cannot read. List every one that can change
     the measured distribution."""
     upload: bool = False
-    """Store new results on the server of `client`, which needs an API key. They are
-    private to your account. The cache never asks for their publication."""
+    """Store new results on the server of `client`, which needs an API key. They will be
+    public once they are approved, with their circuits and job IDs, under the licence
+    CC-BY-4.0. You confirm that you have the right to publish them."""
+    private: bool = False
+    """Keep what `upload` stores private to your account."""
     store: LocalStore = field(default_factory=LocalStore)
     _runs: UnsavedRuns = field(init=False, repr=False)
     """The local store, with the runs that `auto_store=False` keeps out of it."""
@@ -224,6 +228,8 @@ class SamplerCache:
             raise ValueError(f"match must be one of {get_args(Match.__value__)}")
         if self.upload and (self.client is None or self.client.api_key is None):
             raise ValueError("upload=True needs a client with an API key")
+        if self.private and not self.upload:
+            raise ValueError("private=True is about what upload=True stores")
         self._runs = UnsavedRuns(self.store)
         if self.client is not None:
             self._server = ServerRuns(self.client)
@@ -287,7 +293,7 @@ class SamplerCache:
             if self.client is None:
                 return
             for circuit, dist in zip(bound, result.quasi_dists, strict=True):
-                record = self.client.store_circuit(circuit)
+                record = self.client.store_circuit(circuit, private=self.private)
                 self.client.store_collection(
                     dict(dist),
                     metadata={
@@ -299,6 +305,7 @@ class SamplerCache:
                         "circuit_association": "confirmed",
                         "metadata": {"sampler": "V1", "requested_shots": shots},
                     },
+                    private=self.private,
                 )
 
         return CachedJob(
@@ -635,6 +642,7 @@ class SamplerCache:
                     job_id=job_id,
                     execution=execution,
                     metadata={"sampler": "V2", "requested_shots": shots},
+                    private=self.private,
                 )
 
 

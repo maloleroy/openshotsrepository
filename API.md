@@ -14,11 +14,18 @@ client = osr.OSRClient("https://osr.example", api_key=my_key)   # or this one
 client = osr.OSRClient("https://osr.example", api_key="")       # no key: public data only
 ```
 
-**What you store is private.** You can read it, search it and reuse it at once. Nobody else can, and nobody else is told that it exists. Results say who can read them, and who stored them:
+**What you store is meant to be public.** You can read it, search it and reuse it at once. Everyone can once a moderator has approved it, and nobody else is told that it exists before. You have nothing more to do. By storing it, you accept the licence [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/), with credit to your public name, and confirm that you have the right to publish it.
+
+**With `private=True`, only you can read it.** All the methods that store something have this option, and so does [SamplerCache](#where-results-are-kept-and-who-can-see-them).
 
 ```python
-shot = client.store_shot({"00": 500, "11": 500}, backend="ibm_boston", circuit=qc, n_qubits=2)
-shot.metadata.state           # "private"
+counts = {"00": 500, "11": 500}
+shot = client.store_shot(counts, backend="ibm_boston", circuit=qc, n_qubits=2)
+shot.metadata.state           # "pending", then "public"
+mine = client.store_shot(counts, backend="ibm_boston", circuit=qc, n_qubits=2, private=True)
+mine.metadata.state           # "private"
+client.keep_private([shot.id])   # change your mind, before the review
+
 collection = client.get_collection(shot.id)
 collection.state, collection.contributor
 
@@ -26,13 +33,13 @@ for record in client.my_records(kind="collections"):
     print(record.id, record.state, record.created_at, record.bytes)
 client.record(some_id)        # the same, for one record of any kind
 
-client.delete_record(shot.id, unused=True)   # for good, with the circuit that only it used
+client.delete_record(mine.id, unused=True)   # for good, with the circuit that only it used
 client.account()              # public name, role, and storage used and allowed
 client.my_uploads()           # uploads that were interrupted, which use your storage too
 client.delete_upload(upload_id)
 ```
 
-A record that another one uses cannot be deleted, and neither can a pending or public one.
+A public record cannot be deleted, and neither can one that a moderator is reviewing or that another one uses. What will be public cannot refer to a private record: the server names it, and you can store both in the same way.
 
 Take care of your key:
 
@@ -45,7 +52,24 @@ A server that refuses a request raises `OSRError`, a subclass of `httpx.HTTPStat
 
 ## Making your data public
 
-Your data stays private until you ask to publish it and a moderator approves. This is only needed to show it to everyone.
+What you stored without `private=True` waits for a review. When a moderator starts one, the server puts all of it in one request, which you can follow. What you store after that is for the next one.
+
+```python
+for request in client.my_publications():      # newest first
+    request.state, request.reason             # "pending", "approved", "rejected" or "withdrawn"
+request = client.publication(request.id)      # with its records
+
+client.withdraw_publication(request.id)       # change your mind while it is pending
+```
+
+- **Everything that your results refer to is published with them**: circuits, problems, executions with their job IDs, calibrations and source files. Metadata can hold dates, paths and names, so check it before you store it.
+- **What is approved is exactly what was reviewed.** During the review, you can use the records, but not delete or complete them.
+- **A publication cannot be undone.** Public records cannot be edited or deleted. To correct a result, store a new one with `supersedes_id` in its metadata: until it is approved, only you see the correction.
+- What was rejected is private again, and so is what refers to it. You can use it, delete it or ask for its publication as below.
+
+A moderator can withdraw a public record, for example if its data turn out to be wrong. Reading it then raises `WithdrawnError`, with the `.reason`, and SamplerCache does not get its shots any more. If one of your private records refers to it, you can still use it, but not publish it.
+
+### Publishing private data later
 
 ```python
 preview = client.preview_publication([collection.id])
@@ -57,19 +81,9 @@ request = client.request_publication(
     confirms_rights=True,            # you have the right to publish it
     note="Bell states of figure 2",  # for the moderators
 )
-request = client.publication(request.id)
-request.state, request.reason        # "pending", "approved", "rejected" or "withdrawn"
-
-client.withdraw_publication(request.id)       # change your mind while it is pending
-list(client.my_publications(state="pending"))
 ```
 
-- **A preview includes everything that your records refer to**: circuits, problems, executions with their job IDs, calibrations and source files. Metadata can hold dates, paths and names, so check it. Your solutions of the same problems are only included with `include_solutions=True`.
-- **What is approved is exactly what was reviewed.** If your records changed since the preview, `request_publication` raises an error. While a request is pending, you can use its records, but not delete or complete them. What you store later is not part of it.
-- **A publication cannot be undone.** Public records cannot be edited or deleted. To correct a result, store a new one with `supersedes_id` in its metadata, and publish it: until then, only you see the correction.
-- After a rejection, your records are private again. You can use them, delete them or ask again.
-
-A moderator can withdraw a public record, for example if its data turn out to be wrong. Reading it then raises `WithdrawnError`, with the `.reason`, and SamplerCache does not get its shots any more. If one of your private records refers to it, you can still use it, but not publish it.
+The preview includes everything that your records refer to. Your private solutions of the same problems are only included with `include_solutions=True`. If your records changed since the preview, `request_publication` raises an error. The request is then reviewed like the others.
 
 ### For moderators
 
@@ -81,13 +95,13 @@ for request in client.submitted_publications():       # pending ones, of all the
         content = review.read(record)                 # Collection, bytes or dict
 
     client.approve(review)
-    client.reject(request.id, reason="The circuit is missing")
+    client.reject(request.id, reason="Not measured on this device")
 
 client.withdraw_records([record_id], reason="Wrong device")
 list(client.moderation_log())                         # who decided what, when and why
 ```
 
-`approve` publishes what `review` read, or raises an error. The records of a request can only be read through its review, and only while it is pending. You can approve your own requests, but everyone can see that you did. If other public records refer to one that you withdraw, the error names them: withdraw them as well, or use `leave_dependents=True`.
+Listing the pending requests first makes one for each account that stored something to be public, unless its last one still waits for your decision. `approve` publishes what `review` read, or raises an error. The records of a request can only be read through its review, and only while it is pending. You can approve your own requests, but everyone can see that you did. If other public records refer to one that you withdraw, the error names them: withdraw them as well, or use `leave_dependents=True`.
 
 `snippets/publishing.py` has an example for each side.
 
@@ -161,12 +175,13 @@ The wrapper supports V2 PUB batches, parameter sweeps and classical registers, p
 | --- | --- | --- |
 | `SamplerCache(sampler)` | this machine | this machine |
 | `SamplerCache(sampler, client)` | this machine, then the server of `client` | this machine |
-| `SamplerCache(sampler, client, upload=True)` | this machine, then the server | this machine, and the server, where it is **private to your account** |
+| `SamplerCache(sampler, client, upload=True)` | this machine, then the server | this machine, and the server, where it will be **public once it is approved** |
+| `SamplerCache(sampler, client, upload=True, private=True)` | the same | this machine, and the server, where it is **private to your account** |
 | `auto_store=False` with any of these | the same | nothing on this machine |
 
 With `auto_store=False`, the local file is read if it exists, and never written. The runs received from a server stay in memory as long as the object, so that no shot is returned twice. **A replay then depends on the server**: it must answer, and runs added in the meantime can change which shots you get.
 
-A server gives the runs of your account, if the client has an API key, and the public ones. It never gives the private runs of someone else. `upload=True` needs a key. The cache never makes anything public.
+A server gives the runs of your account, if the client has an API key, and the public ones. It never gives the private runs of someone else. `upload=True` needs a key, and shares the circuits, options, dates and job IDs with the counts. Nothing is sent without it.
 
 Without `client`, no server is contacted, whatever `OSR_SERVER_URL` says: even a lookup tells a server which circuits you are working on. A lookup on a server sends the hash of the circuit, the backend, the sampler options and the width.
 
@@ -294,7 +309,7 @@ The physical form is a text, hashed with SHA-256 (`osr-physical-v1`): a line `os
 - The hash of a circuit changes if its registers do not follow the order of its bits, as with `ClassicalRegister(bits=[b1, b0])`. It was the hash of a circuit with other counts. A comment with the positions now ends the OpenQASM text.
 - Searches with `match="physical"` or `"ideal"` return counts in the bits of the circuit that is given.
 - SamplerCache used the server of `OSR_SERVER_URL` by default, and published every new result. It now works on this machine only. Give `client` to look up on a server, and `upload=True` as well to store new results there.
-- Storing anything on a server needs an API key, and what is stored is private. It was public at once.
+- Storing anything on a server needs an API key. What is stored is public once a moderator has approved it, or never with `private=True`. It was public at once.
 - The errors of a server are `OSRError`, with its explanation. They are still `httpx.HTTPStatusError`.
 - The file of the local store has a new format, with the account of private runs. Older files are upgraded when they are opened, and older versions refuse the new ones.
 - `auto_store` only controls the local store.

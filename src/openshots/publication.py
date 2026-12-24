@@ -1,4 +1,8 @@
-"""Requests to make records public, and their review by a moderator."""
+"""Requests to make records public, and their review by a moderator.
+
+The server makes a request with what an account stored without `private=True`. The owner
+of private records can also ask for their publication.
+"""
 
 import hashlib
 from collections import Counter
@@ -71,6 +75,8 @@ class Publication:
     state: str
     """`pending`, `approved`, `rejected`, or `withdrawn` by its owner."""
     contributor: str
+    automatic: bool
+    """The server made it, with what the contributor stored to be public."""
     note: str | None
     """None for the moderators once the request was rejected or withdrawn."""
     created_at: datetime
@@ -95,6 +101,7 @@ class Publication:
             id=data["id"],
             state=data["state"],
             contributor=data["contributor"],
+            automatic=data["automatic"],
             note=data["note"],
             created_at=datetime.fromisoformat(data["created_at"]),
             decided_at=decided and datetime.fromisoformat(decided),
@@ -108,7 +115,8 @@ class Publication:
 
     def __str__(self) -> str:
         date = self.created_at.date()
-        text = f"{self.state} request of {self.contributor}, {date}: {self.note or ''}"
+        kind = "automatic request" if self.automatic else "request"
+        text = f"{self.state} {kind} of {self.contributor}, {date}: {self.note or ''}"
         return f"{text}\n{listed(self.records or [])}".strip()
 
 

@@ -151,6 +151,29 @@ def test_nothing_is_uploaded_by_default():
         cache(Device(), upload=True)
 
 
+@pytest.mark.parametrize("private", [False, True])
+def test_all_that_is_uploaded_is_public_or_private(private):
+    server = FakeServer()
+    sampler = cache(Device(), server.client(), upload=True, private=private)
+    sampler.run([circuit(), renamed()]).result()
+    server.client().store_shot(
+        {"00": 1},
+        backend="device",
+        circuit=circuit(),
+        n_qubits=2,
+        private=private,
+        idempotency_key="shot",
+    )
+    stored = [r for r in server.requests if r.method == "POST"]
+    stored = [r for r in stored if not r.url.path.endswith("/finalize")]
+    kinds = {request.url.path for request in stored}
+    assert kinds == {"/artifacts", "/circuits", "/executions", "/uploads"}
+    choices = {request.url.params.get("private") for request in stored}
+    assert choices == {"true" if private else None}
+    with pytest.raises(ValueError, match="what upload=True stores"):
+        cache(Device(), server.client(), private=True)
+
+
 def test_renaming_and_reordering_do_not_cause_a_miss():
     device = Device()
     original = cache(device).run(circuit(), shots=500)

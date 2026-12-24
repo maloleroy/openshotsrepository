@@ -204,9 +204,10 @@ class ServerRuns:
         job_id: str | None,
         execution: Mapping[str, Any],
         metadata: Mapping[str, Any],
+        private: bool,
     ) -> str:
-        """Store a run, privately. Returns the ID of its collection."""
-        record = self.client.store_circuit(circuit, form=form)
+        """Store a run. Returns the ID of its collection."""
+        record = self.client.store_circuit(circuit, form=form, private=private)
         created = self.client.create_resource(
             "executions",
             {
@@ -215,6 +216,7 @@ class ServerRuns:
                 "job_id": job_id,
                 "data": dict(execution),
             },
+            private=private,
         )
         collection = self.client.store_collection(
             histogram.to_counts(),
@@ -230,6 +232,7 @@ class ServerRuns:
                 "metadata": {**metadata, "run_id": run.id},
             },
             idempotency_key=run.id,
+            private=private,
         )
         return collection.id
 

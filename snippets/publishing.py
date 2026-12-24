@@ -1,15 +1,33 @@
-"""Make your own results public, and review those of the others."""
+"""Share your results with everyone, and review those of the others."""
 
 from collections.abc import Iterable
+
+from qiskit import QuantumCircuit
 
 import openshots as osr
 
 
-def ask_for_publication(server: str, collection_ids: Iterable[str], note: str):
-    """Ask the moderators of a server to publish some of your private results.
+def share(server: str, counts: dict[str, int], qc: QuantumCircuit, backend: str):
+    """Store counts and their circuit, for everyone once a moderator approves them.
 
-    OSR_API_KEY must hold the key of your account.
+    OSR_API_KEY must hold the key of your account. You accept the licence CC-BY-4.0, and
+    must have the right to publish them. With private=True, only you could read them.
     """
+    with osr.OSRClient(server) as client:
+        return client.store_shot(
+            counts, backend=backend, circuit=qc, n_qubits=qc.num_clbits
+        )
+
+
+def follow_reviews(server: str):
+    """Print what the moderators decided about your results."""
+    with osr.OSRClient(server) as client:
+        for request in client.my_publications():
+            print(request, request.reason or "")
+
+
+def publish_private_results(server: str, collection_ids: Iterable[str], note: str):
+    """Ask for the publication of results that you stored with private=True."""
     with osr.OSRClient(server) as client:
         preview = client.preview_publication(collection_ids)
         # Metadata can hold job IDs, dates and paths: read what will be public.

@@ -37,6 +37,10 @@ DEFAULT_URL = "http://localhost:8000"
 class OSRClient:
     """Access to a server: without a key, to the public data only.
 
+    What you store is meant to be public, under the licence CC-BY-4.0. You can use it at
+    once, and everyone can once a moderator has approved it. All the methods that store
+    something take `private=True`, which keeps it for you.
+
     `api_key` is taken from the environment variable `OSR_API_KEY` if it is not given.
     An empty text means no key. The key is never shown, stored or logged. It is only
     sent to this server, over https unless the server is this machine.
@@ -114,7 +118,11 @@ class OSRClient:
         return self.request(method, path, **kwargs).json()
 
     def account(self) -> dict:
-        """Your account: public name, role, and storage used and allowed, in bytes."""
+        """Your account: public name, role, and storage used and allowed, in bytes.
+
+        Public records do not use your storage. Moderators have no limit: their
+        `quota_bytes` is None.
+        """
         return self._json("GET", "/account")
 
     def list_keys(self) -> list[dict]:
@@ -154,11 +162,11 @@ class OSRClient:
         return Record.read(self._json("GET", f"/records/{record_id}"))
 
     def delete_record(self, record_id: str, *, unused: bool = False) -> list[str]:
-        """Delete one of your private records for good, with its content.
+        """Delete one of your records that is not public, for good, with its content.
 
         With `unused`, also delete the records that only this one used, such as its
-        circuit. Returns the IDs of what was deleted. Records that others refer to, and
-        public ones, cannot be deleted.
+        circuit. Returns the IDs of what was deleted. Records that others refer to, or
+        that a moderator is reviewing, cannot be deleted.
         """
         path = f"/records/{record_id}"
         return self._json("DELETE", path, params={"unused": unused})["deleted"]
@@ -171,11 +179,22 @@ class OSRClient:
         """Abandon an upload that was not finished."""
         self.request("DELETE", f"/uploads/{upload_id}")
 
+    def keep_private(self, record_ids: Iterable[str]) -> list[str]:
+        """Change your mind about records that wait for a review: they stay private.
+
+        So do the records that refer to them. Returns the IDs of those that waited. If
+        the review has started, use `withdraw_publication` instead.
+        """
+        body = {"records": list(record_ids)}
+        answer = self._json("POST", "/publications/keep-private", json=body)
+        return answer["kept_private"]
+
     def preview_publication(
         self, record_ids: Iterable[str], *, include_solutions: bool = False
     ) -> Preview:
-        """List everything that publishing some of your records would make public.
+        """List everything that publishing some of your private records would make public.
 
+        What you stored without `private=True` does not need this: it is reviewed anyway.
         This includes the records that they refer to, such as circuits, jobs and source
         files. Solutions of the problems only are with `include_solutions`. Nothing is
         sent to the moderators.
@@ -193,8 +212,8 @@ class OSRClient:
         credit to your public name. With `confirms_rights=True`, you confirm that you
         have the right to publish them. `note` is for the moderators.
 
-        The records stay private until the decision, and you can use them, but not
-        delete them. Raises an error if they changed since the preview.
+        Only you and the moderators can read the records until the decision. You can use
+        them, but not delete them. Raises an error if they changed since the preview.
         """
         body = {
             "records": preview.requested,
@@ -209,12 +228,15 @@ class OSRClient:
     def my_publications(
         self, *, state: str | None = None, limit: int | None = None
     ) -> Iterator[Publication]:
-        """List your requests for publication, newest first, without their records."""
+        """List the requests to publish your records, newest first, without the records.
+
+        This includes the `automatic` ones, for what you stored without `private=True`.
+        """
         for found in self._pages("/publications", {"state": state, "limit": limit}):
             yield Publication.read(found)
 
     def publication(self, publication_id: str) -> Publication:
-        """State and records of one of your requests for publication."""
+        """State and records of a request to publish your records."""
         return Publication.read(self._json("GET", f"/publications/{publication_id}"))
 
     def withdraw_publication(self, publication_id: str) -> Publication:
@@ -225,8 +247,14 @@ class OSRClient:
     def submitted_publications(
         self, *, state: str | None = "pending", limit: int | None = None
     ) -> Iterator[Publication]:
-        """For moderators: list the requests of all the accounts, newest first."""
+        """For moderators: list the requests of all the accounts, newest first.
+
+        To list the pending ones, this first makes a request with what each account has
+        stored to be public, unless its last one still waits for a decision.
+        """
         filters = {"state": state, "limit": limit}
+        if state == "pending":
+            self.request("POST", "/moderation/requests")
         for found in self._pages("/moderation/requests", filters):
             yield Publication.read(found)
 
@@ -276,8 +304,17 @@ class OSRClient:
         )
 
     def create_resource(
-        self, resource: str, data: dict, *, idempotency_key: str | None = None
+        self,
+        resource: str,
+        data: dict,
+        *,
+        idempotency_key: str | None = None,
+        private: bool = False,
     ) -> dict:
+        """Store a source, problem, solution, circuit, calibration or execution.
+
+        It will be public once it is approved, unless it is `private`.
+        """
         if resource not in {
             "sources",
             "problems",
@@ -288,7 +325,11 @@ class OSRClient:
         }:
             raise ValueError("unknown resource")
         return self._json(
-            "POST", f"/{resource}", json=data, headers=self._headers(idempotency_key)
+            "POST",
+            f"/{resource}",
+            params=visibility(private),
+            json=data,
+            headers=self._headers(idempotency_key),
         )
 
     def get_resource(self, resource: str, resource_id: str) -> dict:
@@ -336,11 +377,17 @@ class OSRClient:
         *,
         format: str,
         media_type: str = "application/octet-stream",
+        private: bool = False,
     ) -> dict:
+        """Store a file, once for each account, whatever the number of calls.
+
+        It will be public once it is approved, unless it is `private` in every call.
+        """
+        described = {"format": format, "media_type": media_type}
         return self._json(
             "POST",
             "/artifacts",
-            params={"format": format, "media_type": media_type},
+            params={**described, **visibility(private)},
             content=content,
         )
 
@@ -356,17 +403,22 @@ class OSRClient:
         data=None,
         idempotency_key=None,
         form: PhysicalForm | None = None,
+        private: bool = False,
     ):
         """Store a bound circuit, with its physical form if it has one.
 
-        `form` replaces the form computed here, which assumes that no gate is free.
+        `form` replaces the form computed here, which assumes that no gate is free. The
+        circuit will be public once it is approved, unless it is `private`.
         """
         payload, scheme, format, media_type = circuit_fingerprint(circuit)
         form = form or physical_form(circuit)
         physical = None
         if form is not None:
             document = self.store_artifact(
-                form.text.encode(), format=PHYSICAL_SCHEME, media_type="text/plain"
+                form.text.encode(),
+                format=PHYSICAL_SCHEME,
+                media_type="text/plain",
+                private=private,
             )
             physical = {
                 "scheme": PHYSICAL_SCHEME,
@@ -374,7 +426,9 @@ class OSRClient:
                 "artifact_id": document["id"],
                 "outputs": form.outputs,
             }
-        artifact = self.store_artifact(payload, format=format, media_type=media_type)
+        artifact = self.store_artifact(
+            payload, format=format, media_type=media_type, private=private
+        )
         return self.create_resource(
             "circuits",
             {
@@ -389,11 +443,22 @@ class OSRClient:
                 "physical": physical,
             },
             idempotency_key=idempotency_key,
+            private=private,
         )
 
-    def start_upload(self, metadata: dict, *, idempotency_key=None) -> dict:
+    def start_upload(
+        self, metadata: dict, *, idempotency_key=None, private: bool = False
+    ) -> dict:
+        """Start to store a collection, block by block.
+
+        It will be public once it is approved, unless it is `private`.
+        """
         return self._json(
-            "POST", "/uploads", json=metadata, headers=self._headers(idempotency_key)
+            "POST",
+            "/uploads",
+            params=visibility(private),
+            json=metadata,
+            headers=self._headers(idempotency_key),
         )
 
     def upload_status(self, upload_id: str) -> dict:
@@ -421,13 +486,17 @@ class OSRClient:
         *,
         metadata: dict,
         idempotency_key=None,
+        private: bool = False,
     ) -> Collection:
         """Upload sorted entries without building a string-keyed histogram.
 
-        The result is private to your account.
+        The result will be public once it is approved, unless it is `private`. Then the
+        records that it refers to can be private too.
         Retrying with the same key verifies each chunk against existing data.
         """
-        upload = self.start_upload(metadata, idempotency_key=idempotency_key)
+        upload = self.start_upload(
+            metadata, idempotency_key=idempotency_key, private=private
+        )
         weighted = not metadata.get("result_kind", "hardware_counts").endswith(
             "_counts"
         )
@@ -446,7 +515,9 @@ class OSRClient:
         *,
         metadata: dict,
         idempotency_key=None,
+        private: bool = False,
     ) -> Collection:
+        """Store counts, probabilities or weights by state, like `store_entries`."""
         weighted = not metadata.get("result_kind", "hardware_counts").endswith(
             "_counts"
         )
@@ -454,6 +525,7 @@ class OSRClient:
             normalize(values, metadata["n_qubits"], weighted),
             metadata=metadata,
             idempotency_key=idempotency_key,
+            private=private,
         )
 
     def store_shot(
@@ -465,12 +537,17 @@ class OSRClient:
         circuit_hash=None,
         n_qubits: int,
         tags=None,
+        private: bool = False,
         **metadata,
     ) -> Shot:
+        """Store the counts of a circuit, and the circuit if it is given.
+
+        They will be public once they are approved, unless they are `private`.
+        """
         if circuit is not None:
             if n_qubits != circuit.num_clbits:
                 raise ValueError("n_qubits must equal the measured classical width")
-            record = self.store_circuit(circuit)
+            record = self.store_circuit(circuit, private=private)
             circuit_hash = record["circuit_hash"]
             metadata.setdefault("circuit_id", record["id"])
         elif circuit_hash is None:
@@ -486,7 +563,7 @@ class OSRClient:
             **metadata,
         }
         collection = self.store_collection(
-            counts, metadata=meta, idempotency_key=idempotency_key
+            counts, metadata=meta, idempotency_key=idempotency_key, private=private
         )
         return collection.shot()
 
@@ -625,6 +702,11 @@ class OSRClient:
             return response.status_code == 200
         except httpx.RequestError:
             return False
+
+
+def visibility(private: bool) -> dict[str, str]:
+    """Parameters of a request that stores something."""
+    return {"private": "true"} if private else {}
 
 
 def check_limit(limit: Any) -> None:
