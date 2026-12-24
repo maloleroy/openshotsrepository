@@ -32,7 +32,7 @@ client.my_uploads()           # uploads that were interrupted, which use your st
 client.delete_upload(upload_id)
 ```
 
-A record that another one uses cannot be deleted, and neither can a public one.
+A record that another one uses cannot be deleted, and neither can a pending or public one.
 
 Take care of your key:
 
@@ -42,6 +42,54 @@ Take care of your key:
 - `client.create_key("laptop")` returns a new key of your account, in `.key`, which can only be read then. `client.list_keys()` lists them, and `client.revoke_key(id)` stops one at once.
 
 A server that refuses a request raises `OSRError`, a subclass of `httpx.HTTPStatusError`, with its explanation. `AuthenticationError` means that the key is missing, wrong, expired or revoked. A wrong key is never treated like no key, not even to read public data. `NotAllowedError` means that your account does not have a right, and `WithdrawnError` that a public record was withdrawn, for the reason in `.reason`.
+
+## Making your data public
+
+Your data stays private until you ask to publish it and a moderator approves. This is only needed to show it to everyone.
+
+```python
+preview = client.preview_publication([collection.id])
+print(preview)                       # everything that would be public: read it
+
+request = client.request_publication(
+    preview,
+    licence="CC-BY-4.0",             # anyone can reuse it, with credit to your public name
+    confirms_rights=True,            # you have the right to publish it
+    note="Bell states of figure 2",  # for the moderators
+)
+request = client.publication(request.id)
+request.state, request.reason        # "pending", "approved", "rejected" or "withdrawn"
+
+client.withdraw_publication(request.id)       # change your mind while it is pending
+list(client.my_publications(state="pending"))
+```
+
+- **A preview includes everything that your records refer to**: circuits, problems, executions with their job IDs, calibrations and source files. Metadata can hold dates, paths and names, so check it. Your solutions of the same problems are only included with `include_solutions=True`.
+- **What is approved is exactly what was reviewed.** If your records changed since the preview, `request_publication` raises an error. While a request is pending, you can use its records, but not delete or complete them. What you store later is not part of it.
+- **A publication cannot be undone.** Public records cannot be edited or deleted. To correct a result, store a new one with `supersedes_id` in its metadata, and publish it: until then, only you see the correction.
+- After a rejection, your records are private again. You can use them, delete them or ask again.
+
+A moderator can withdraw a public record, for example if its data turn out to be wrong. Reading it then raises `WithdrawnError`, with the `.reason`, and SamplerCache does not get its shots any more. If one of your private records refers to it, you can still use it, but not publish it.
+
+### For moderators
+
+```python
+for request in client.submitted_publications():       # pending ones, of all the accounts
+    review = client.review(request.id)
+    print(review.publication)                         # who, why, and the list of records
+    for record in review.publication.records:
+        content = review.read(record)                 # Collection, bytes or dict
+
+    client.approve(review)
+    client.reject(request.id, reason="The circuit is missing")
+
+client.withdraw_records([record_id], reason="Wrong device")
+list(client.moderation_log())                         # who decided what, when and why
+```
+
+`approve` publishes what `review` read, or raises an error. The records of a request can only be read through its review, and only while it is pending. You can approve your own requests, but everyone can see that you did. If other public records refer to one that you withdraw, the error names them: withdraw them as well, or use `leave_dependents=True`.
+
+`snippets/publishing.py` has an example for each side.
 
 ## Typed collections and streaming
 
@@ -263,6 +311,6 @@ The physical form is a text, hashed with SHA-256 (`osr-physical-v1`): a line `os
 
 Both the unchanged README expression and ordinary parenthesized `&` expressions work. Python `and` raises an explicit error because it would otherwise drop a condition. Prefer `(backend == name) & (n_qubits == width)`.
 
-The functions in `snippets/` show mitigation callbacks, combined counts, expression filters, field projections and sampler caching. They accept your bound circuit and provider objects explicitly and perform no network calls at module import. These examples are included in the formatting and lint checks.
+The functions in `snippets/` show mitigation callbacks, combined counts, expression filters, field projections, sampler caching and publication. They accept your bound circuit and provider objects explicitly and perform no network calls at module import. These examples are included in the formatting and lint checks.
 
 The server now requires DATABASE_URL for PostgreSQL. See `../server/docs/deployment.md`, `api.md`, `database-design.md` and `importing.md` for startup, immutable versions, binary encoding and historical-data imports. No public deployment is performed by the local test suite.

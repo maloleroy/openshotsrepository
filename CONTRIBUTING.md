@@ -69,6 +69,8 @@ AI tools are welcome, and the bar stays the same: a person must understand the c
 
 There is no public server accepting submissions yet. If you have results to share, open an issue describing them, without attaching the data.
 
+On a server where you have an account, what you upload is private: you can use it without asking anyone. To publish it, you [send a request](API.md#making-your-data-public), and a moderator checks what follows.
+
 ### What we are looking for
 
 - Counts measured on quantum hardware, with the exact circuit that was run.
@@ -95,13 +97,13 @@ If you don't know something, say so. A missing value is fine; a guessed one is n
 ### Before you submit
 
 - **Check that you have the right to publish the data.** Your employer, your co-authors, your hardware provider's terms or a pending patent may restrict it.
-- **Remove anything private.** Metadata is public too, including file names, paths and job tags.
-- **Treat publication as permanent.** Published records cannot be edited or deleted through the API. Corrections are added as new versions, and the old ones stay visible.
+- **Remove anything private.** Metadata is public too, including file names, paths and job tags. So are the circuits, jobs and source files of your results: the preview of a request lists them.
+- **Treat publication as permanent.** Published records cannot be edited or deleted. Corrections are added as new versions, and the old ones stay visible. If something should not have been published, a moderator can withdraw it, but others may already have copied it.
 
 ## Licensing
 
 - **Code:** contributions are made under the [Apache License 2.0](LICENSE), as described in its section 5.
-- **Data:** submissions are published under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) unless we agree on another open licence in the issue.
+- **Data:** submissions are published under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). A request for publication records that you accept it, and credits your public name.
 
 ## Questions and security
 
