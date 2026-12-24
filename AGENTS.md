@@ -8,9 +8,9 @@
 
 ## Git and production
 
-- Commit atomically: your work process should be easy to understand by readint commit titles.
+- Commit atomically: your work process should be easy to understand by reading commit titles.
 - When handling a GitHub issue, use branch `<issue number>-<title>`; one issue = one branch = one PR = one merge to `main`, without squash or rebase. Use `gh issue view <number>` for issue details.
-- Pushes to `main` deploy through GitHub Actions. Production host: `ssh debian@malo.cs-campus.fr`. Review `README.md` and `deploy/rollback.sh` before recovery work; preserve the live database.
+- Only the server repository deploys: pushes to its `main` go to production through GitHub Actions once its deploy workflow is committed. Production host: `ssh debian@malo.cs-campus.fr`. Before recovery work, read `docs/deployment.md` in the server repository, especially "Backup and restore"; preserve the live database.
 
 ## Code style
 
