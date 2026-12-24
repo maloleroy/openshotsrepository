@@ -2,6 +2,47 @@
 
 The README and existing high-level functions are preserved: OSRClient, results/results_int, filter/concat/all/first/count and SamplerCache. Python 3.13+, Qiskit 2.3+ and PostgreSQL-backed OSR 0.2 are supported. The editable package and wheel build use hatchling.
 
+## Your account and your data
+
+Anyone can read the public data of a server. To store results, and to read your own, you need an API key, which the operator of the server gives you.
+
+```python
+import openshots as osr
+
+client = osr.OSRClient("https://osr.example")                   # the key of OSR_API_KEY
+client = osr.OSRClient("https://osr.example", api_key=my_key)   # or this one
+client = osr.OSRClient("https://osr.example", api_key="")       # no key: public data only
+```
+
+**What you store is private.** You can read it, search it and reuse it at once. Nobody else can, and nobody else is told that it exists. Results say who can read them, and who stored them:
+
+```python
+shot = client.store_shot({"00": 500, "11": 500}, backend="ibm_boston", circuit=qc, n_qubits=2)
+shot.metadata.state           # "private"
+collection = client.get_collection(shot.id)
+collection.state, collection.contributor
+
+for record in client.my_records(kind="collections"):
+    print(record.id, record.state, record.created_at, record.bytes)
+client.record(some_id)        # the same, for one record of any kind
+
+client.delete_record(shot.id, unused=True)   # for good, with the circuit that only it used
+client.account()              # public name, role, and storage used and allowed
+client.my_uploads()           # uploads that were interrupted, which use your storage too
+client.delete_upload(upload_id)
+```
+
+A record that another one uses cannot be deleted, and neither can a public one.
+
+Take care of your key:
+
+- It is sent to this server only, over https unless the server is this machine. Redirections are not followed. An address that would show the key to others raises ValueError.
+- It is never in `repr`, errors or logs, nor in the local file of SamplerCache. Do not write it in your scripts: use `OSR_API_KEY`.
+- If `OSR_SERVER_URL` is set, `OSR_API_KEY` is the key of that server, and is not sent to another one.
+- `client.create_key("laptop")` returns a new key of your account, in `.key`, which can only be read then. `client.list_keys()` lists them, and `client.revoke_key(id)` stops one at once.
+
+A server that refuses a request raises `OSRError`, a subclass of `httpx.HTTPStatusError`, with its explanation. `AuthenticationError` means that the key is missing, wrong, expired or revoked. A wrong key is never treated like no key, not even to read public data. `NotAllowedError` means that your account does not have a right, and `WithdrawnError` that a public record was withdrawn, for the reason in `.reason`.
+
 ## Typed collections and streaming
 
 ```python
@@ -18,7 +59,7 @@ with OSRClient() as client:
 
 Use `store_collection(values, metadata=...)` for count/float mappings, or `store_entries(sorted_entries, metadata=..., idempotency_key=...)` for bounded-memory uploads. Entries must be unique and numerically sorted, states must fit the declared width, and counts must be positive u32. Retries verify the uploaded chunks; changed content under the same key fails. For resumable custom importers, use start_upload/upload_status/put_chunk/finalize_upload.
 
-`store_entries` supplies the expected chunk count at atomic finalization, preventing shorter retries from publishing leftover staged chunks. Custom upload workflows should also use `finalize_upload(id, expected_chunks=N)`; omitting the assertion publishes all staged chunks.
+`store_entries` supplies the expected chunk count at atomic finalization, preventing shorter retries from storing leftover staged chunks. Custom upload workflows should also use `finalize_upload(id, expected_chunks=N)`; omitting the assertion stores all staged chunks.
 
 `store_circuit(qc, problem_id=..., qaoa_p=..., data=...)` fingerprints bound QASM3 bytes. Circuits unsupported by QASM3 export (for example initialize) use an explicit artifact-sha256-v1 QPY fingerprint. Use `store_artifact`, `create_resource`, `get_resource` and `iter_resources` for original circuit archives, sources, problems, solutions, calibration and executions. `get_artifact` validates the content checksum. Every server resource ID is UUIDv4; fingerprints are separate content hashes.
 
@@ -47,7 +88,7 @@ for other in found.problems:
 
 `StateMapping.apply` takes an integer or a bitstring and returns the same type. Bit i is variable i, bit 0 is the least significant, and strings show the most significant bit first. `first.then(second)` composes two mappings. To translate counts, apply the mapping to each key: `{mapping.apply(state): n for state, n in counts.items()}`.
 
-An empty list is only conclusive if `found.complete` is true: otherwise, problems of the same size are still undecided, or `limit=` was reached. `equivalent_problems` raises ValueError when the problem itself is undecided (`unknown`) or states no quadratic objective (`not_applicable`); `problem["equivalence"]` holds the status, the reason and the `canonical_hash`, which `iter_resources("problems", canonical_hash=...)` accepts as a filter.
+The list covers the problems that you can read. An empty one is only conclusive if `found.complete` is true: otherwise, problems of the same size are still undecided, or `limit=` was reached. `equivalent_problems` raises ValueError when the problem itself is undecided (`unknown`) or states no quadratic objective (`not_applicable`); `problem["equivalence"]` holds the status, the reason and the `canonical_hash`, which `iter_resources("problems", canonical_hash=...)` accepts as a filter.
 
 Coefficients are compared exactly, as the decimals that Python prints: `0.1 + 0.2` and `0.3` are different, and so is a copy scaled by a rounded factor. Prefer integers when you can. The full definition and its limits are in the server's `docs/api.md`.
 
@@ -72,10 +113,12 @@ The wrapper supports V2 PUB batches, parameter sweeps and classical registers, p
 | --- | --- | --- |
 | `SamplerCache(sampler)` | this machine | this machine |
 | `SamplerCache(sampler, client)` | this machine, then the server of `client` | this machine |
-| `SamplerCache(sampler, client, publish=True)` | this machine, then the server | this machine, and **publicly on the server, for good** |
+| `SamplerCache(sampler, client, upload=True)` | this machine, then the server | this machine, and the server, where it is **private to your account** |
 | `auto_store=False` with any of these | the same | nothing on this machine |
 
-With `auto_store=False`, the local file is read if it exists, and never written. The runs received from a server stay in memory as long as the object, so that no shot is returned twice. **A replay then depends on the server**: it must answer, and runs published in the meantime can change which shots you get.
+With `auto_store=False`, the local file is read if it exists, and never written. The runs received from a server stay in memory as long as the object, so that no shot is returned twice. **A replay then depends on the server**: it must answer, and runs added in the meantime can change which shots you get.
+
+A server gives the runs of your account, if the client has an API key, and the public ones. It never gives the private runs of someone else. `upload=True` needs a key. The cache never makes anything public.
 
 Without `client`, no server is contacted, whatever `OSR_SERVER_URL` says: even a lookup tells a server which circuits you are working on. A lookup on a server sends the hash of the circuit, the backend, the sampler options and the width.
 
@@ -88,7 +131,7 @@ store.clear()                             # erase every result of the file
 osr.SamplerCache(sampler, store=store)
 ```
 
-A damaged file raises `LocalStoreError` instead of returning doubtful results, and so does a file written by a newer version. The file is not encrypted.
+A damaged file raises `LocalStoreError` instead of returning doubtful results, and so does a file written by a newer version. The file is not encrypted. It never holds your API key.
 
 ### What is reused
 
@@ -129,16 +172,17 @@ job.result()[0].metadata["osr"]
 # {"reused": True, "match": "physical", "shot_order": "reconstructed_from_counts",
 #  "collection_ids": [[...]],
 #  "runs": [[{"run_id": ..., "server": None, "match": "physical", "shots": [0, 1000],
-#             "run_shots": 3000, "executed_from": ..., "executed_to": ...}]]}
+#             "run_shots": 3000, "executed_from": ..., "executed_to": ...,
+#             "state": None, "contributor": None}]]}
 ```
 
-`runs` and `collection_ids` have one list per point of the sweep. `server` is None for a run that was measured on this machine. V1 results have the same fields in their metadata.
+`runs` and `collection_ids` have one list per point of the sweep. `server` is None for a run that was measured on this machine. For the others, `state` and `contributor` are those of the time when the run was copied. V1 results have the same fields in their metadata.
 
 ### Results from a server
 
-The client checks that the circuit has the hash that was asked for, that backend, options and width are the same, and that the counts match their checksums and total. Records that fail are skipped, and a server that does not answer only causes a warning. Runs that are used are copied to the local store, unless `auto_store=False`, so that a replay does not depend on the server. They are only used again by objects that are given the same server. A correction published later does not reach these copies: call `store.clear()` to forget them.
+The client checks that the circuit has the hash that was asked for, that backend, options and width are the same, and that the counts match their checksums and total. Records that fail are skipped, and a server that does not answer only causes a warning. A wrong API key raises an error before any job is submitted. Runs that are used are copied to the local store, unless `auto_store=False`, so that a replay does not depend on the server. They are only used again by objects that are given the same server, and copies of private runs only with a key of the same account. **A later correction or withdrawal does not reach these copies**: call `store.clear()` to forget them.
 
-**These checks cannot tell whether a result was really measured. Results from a server are as trustworthy as the people who can publish there.** Today, anyone who can reach a server can publish on it.
+**These checks cannot tell whether a result was really measured.** Public results are as trustworthy as their contributors.
 
 ## Match levels
 
@@ -193,7 +237,7 @@ A result whose bits cannot be placed for sure is left out with a warning, and co
 
 `client.iter_collections(physical_hash=...)`, without a circuit, is the raw filter of the server: each result keeps the bits of its own circuit. Read their `outputs` before you add them up.
 
-Circuits published by older versions have no physical form. Searches find them with `exact` only, and `ideal` counts them as undecided.
+Circuits stored by older versions have no physical form. Searches find them with `exact` only, and `ideal` counts them as undecided.
 
 The physical form is a text, hashed with SHA-256 (`osr-physical-v1`): a line `osr-physical-v1`, a line `qubits N`, then one instruction per line, `name qubit qubit | angle angle`, with angles as hexadecimal floating-point numbers and a unit before the duration of a delay. The order is the smallest one, by name and qubits, among those that keep the sequence of every qubit.
 
@@ -201,14 +245,17 @@ The physical form is a text, hashed with SHA-256 (`osr-physical-v1`): a line `os
 
 - The hash of a circuit changes if its registers do not follow the order of its bits, as with `ClassicalRegister(bits=[b1, b0])`. It was the hash of a circuit with other counts. A comment with the positions now ends the OpenQASM text.
 - Searches with `match="physical"` or `"ideal"` return counts in the bits of the circuit that is given.
-- SamplerCache used the server of `OSR_SERVER_URL` by default, and published every new result. It now works on this machine only. Give `client` to look up on a server, and `publish=True` as well to publish.
+- SamplerCache used the server of `OSR_SERVER_URL` by default, and published every new result. It now works on this machine only. Give `client` to look up on a server, and `upload=True` as well to store new results there.
+- Storing anything on a server needs an API key, and what is stored is private. It was public at once.
+- The errors of a server are `OSRError`, with its explanation. They are still `httpx.HTTPStatusError`.
+- The file of the local store has a new format, with the account of private runs. Older files are upgraded when they are opened, and older versions refuse the new ones.
 - `auto_store` only controls the local store.
-- Sampler options are part of the match. Results published until now have no recorded options: they can be searched, but are not reused. `sample_cache` requires `sampler_options`, and draws from one exact circuit.
+- Sampler options are part of the match. Results stored until now have no recorded options: they can be searched, but are not reused. `sample_cache` requires `sampler_options`, and draws from one exact circuit.
 - Repeated requests return new shots, then run the sampler. They returned the same shots.
 - Samplers whose options or kind of backend cannot be read are not reused any more, unless you declare them.
 - Inconsistent data from a server is skipped with a warning. It raised an error.
 - `executed_after` and `executed_before` need a time zone, and are checked when the object is created.
-- Publishing circuits requires a server that knows physical forms: update the server first.
+- Storing circuits requires a server that knows physical forms: update the server first.
 
 ## Filters and server setup
 

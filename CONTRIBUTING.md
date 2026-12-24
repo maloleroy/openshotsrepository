@@ -40,10 +40,12 @@ uv run ruff format src tests snippets
 Changes that affect how the client talks to the server also need the integration tests, against a server running locally:
 
 ```bash
-OSR_INTEGRATION_TESTS=1 OSR_SERVER_URL=http://localhost:8000 uv run pytest tests/test_integration.py
+OSR_INTEGRATION_TESTS=1 OSR_SERVER_URL=http://localhost:8000 \
+  OSR_API_KEY=... OSR_OTHER_API_KEY=... OSR_MODERATOR_API_KEY=... \
+  uv run pytest tests/test_integration.py
 ```
 
-Never run them against a shared server: they publish test records, and published records cannot be deleted.
+They need the keys of three accounts, which the [top of the file](tests/test_integration.py) explains how to create. Never run them against a shared server: they publish test records, and published records cannot be deleted.
 
 ### Commits and pull requests
 
