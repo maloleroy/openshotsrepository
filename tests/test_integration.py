@@ -521,6 +521,69 @@ def test_keys_are_managed_by_their_account(client, other, anonymous):
     assert isinstance(list(anonymous.iter_collections(limit=1)), list)
 
 
+def test_uploads_become_public_without_a_request(
+    client, other, moderator, anonymous, tmp_path
+):
+    approve_uploads(moderator)
+    name = f"device-{uuid4()}"
+
+    def user(folder: str, by: OSRClient, **settings):
+        store = LocalStore(tmp_path / folder / "runs.sqlite3")
+        return cache(Device(name=name), by, store=store, **settings)
+
+    # Angles that no other test uses, so that each circuit has its own files.
+    good, wrong, mine = (bell(random.uniform(0.1, 3.0)) for _ in range(3))
+    owner = user("owner", client, upload=True)
+    owner.run([good, wrong], shots=300).result()
+    user("private", client, upload=True, private=True).run(mine, shots=300).result()
+    hashes = {circuit_to_hash(c): c for c in (good, wrong, mine)}
+    stored = {
+        found.metadata["circuit_hash"]: found
+        for found in client.iter_collections(backend=name)
+    }
+    first, second, third = (stored[text] for text in hashes)
+    assert [c.state for c in (first, second, third)] == [
+        "pending",
+        "pending",
+        "private",
+    ]
+    # What will be public cannot refer to what is private.
+    metadata = {"n_qubits": 2, "backend": name, "parents": [third.id]}
+    with pytest.raises(OSRError, match=f"{third.id} is private"):
+        client.store_collection({"00": 1}, metadata=metadata)
+    derived = client.store_collection({"00": 1}, metadata=metadata, private=True)
+    assert derived.state == "private"
+
+    # The moderator finds all of it in one request, and refuses one circuit.
+    found = [r for r in moderator.submitted_publications() if r.automatic]
+    [request] = [r for r in found if r.contributor == client.account()["name"]]
+    review = moderator.review(request.id)
+    listed = {record.id for record in review.publication.records or []}
+    assert {first.id, second.id} <= listed and not {third.id, derived.id} & listed
+    assert client.record(first.id).state == "pending"
+    with pytest.raises(OSRError, match=request.id):
+        client.keep_private([first.id])
+    refused = second.metadata["circuit_id"]
+    approved = moderator.approve(review, leave_out=[refused], reason="wrong angle")
+    assert approved.n_records == len(listed) - approved.n_left_out
+    result = client.publication(request.id)
+    assert (result.state, result.reason) == ("approved", "wrong angle")
+    assert {refused, second.id} <= set(result.left_out or [])
+
+    states = [client.get_collection(c.id).state for c in (first, second, third)]
+    assert states == ["public", "private", "private"]
+    for number, by in enumerate((other, moderator, anonymous)):
+        assert [c.id for c in by.iter_collections(backend=name)] == [first.id]
+        assert user(f"good {number}", by).run(good, shots=300).from_cache
+        for hidden in (wrong, mine):
+            assert not user(f"hidden {number}", by).run(hidden, shots=1).from_cache
+    # The same circuit can be shared again, in a new request.
+    record = client.store_circuit(wrong)
+    assert record["access"]["state"] == "pending"
+    assert record["id"] in client.keep_private([record["id"]])
+    assert client.record(record["id"]).state == "private"
+
+
 def test_publication_with_two_users_and_a_moderator(
     client, other, moderator, anonymous, tmp_path
 ):

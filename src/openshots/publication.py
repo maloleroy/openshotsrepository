@@ -86,11 +86,15 @@ class Publication:
     decided_by_contributor: bool
     """The contributor is a moderator, and decided about their own request."""
     n_records: int
+    n_left_out: int
+    """Number of records that the moderator left out, which are private again."""
     records: list[Record] | None = field(repr=False)
     """What it covers. None in a list of requests, and for the moderators once it was
     rejected or withdrawn. Records that were deleted or withdrawn since are not there."""
     public_references: list[str] | None = field(repr=False)
     """IDs of public records that these refer to."""
+    left_out: list[str] | None = field(repr=False)
+    """IDs of what was left out. None in a list of requests, and for the moderators."""
     digest: str | None = field(repr=False)
 
     @classmethod
@@ -108,8 +112,10 @@ class Publication:
             reason=data["reason"],
             decided_by_contributor=data["decided_by_contributor"],
             n_records=data["n_records"],
+            n_left_out=data["n_left_out"],
             records=records and [Record.read(record) for record in records],
             public_references=data.get("public_references"),
+            left_out=data.get("left_out"),
             digest=data.get("digest"),
         )
 
@@ -117,6 +123,8 @@ class Publication:
         date = self.created_at.date()
         kind = "automatic request" if self.automatic else "request"
         text = f"{self.state} {kind} of {self.contributor}, {date}: {self.note or ''}"
+        if self.n_left_out:
+            text += f"\n{self.n_left_out} records were left out: {self.reason}"
         return f"{text}\n{listed(self.records or [])}".strip()
 
 

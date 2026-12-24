@@ -263,10 +263,24 @@ class OSRClient:
         data = self._json("GET", f"/moderation/requests/{publication_id}")
         return Review(Publication.read(data), self)
 
-    def approve(self, review: Review, *, reason: str | None = None) -> Publication:
-        """For moderators: make public, for good, exactly what was reviewed."""
+    def approve(
+        self,
+        review: Review,
+        *,
+        leave_out: Iterable[str] = (),
+        reason: str | None = None,
+    ) -> Publication:
+        """For moderators: make public, for good, exactly what was reviewed.
+
+        `leave_out` has the IDs of records to keep private, for the `reason` given to
+        their owner. The records of the request that refer to them are left out as well.
+        """
         request = review.publication
-        body = {"digest": request.digest, "reason": reason}
+        body = {
+            "digest": request.digest,
+            "leave_out": list(leave_out),
+            "reason": reason,
+        }
         path = f"/moderation/requests/{request.id}/approve"
         return Publication.read(self._json("POST", path, json=body))
 

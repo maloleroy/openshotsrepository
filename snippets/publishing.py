@@ -52,8 +52,9 @@ def review_requests(server: str):
                 content = review.read(record)
                 if isinstance(content, osr.Collection):
                     print(content.metadata, content.values())
-            reason = input("Reason to reject it, or nothing to approve: ")
-            if reason:
-                client.reject(request.id, reason=reason)
-            else:
-                client.approve(review)
+            if input("Reject all of it? [y/N] ") == "y":
+                client.reject(request.id, reason=input("Reason: "))
+                continue
+            wrong = input("IDs of records to leave out, if any: ").split()
+            reason = input("Reason: ") if wrong else None
+            client.approve(review, leave_out=wrong, reason=reason)

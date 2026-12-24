@@ -58,6 +58,7 @@ What you stored without `private=True` waits for a review. When a moderator star
 for request in client.my_publications():      # newest first
     request.state, request.reason             # "pending", "approved", "rejected" or "withdrawn"
 request = client.publication(request.id)      # with its records
+request.left_out                              # IDs of what the moderator did not approve
 
 client.withdraw_publication(request.id)       # change your mind while it is pending
 ```
@@ -65,7 +66,7 @@ client.withdraw_publication(request.id)       # change your mind while it is pen
 - **Everything that your results refer to is published with them**: circuits, problems, executions with their job IDs, calibrations and source files. Metadata can hold dates, paths and names, so check it before you store it.
 - **What is approved is exactly what was reviewed.** During the review, you can use the records, but not delete or complete them.
 - **A publication cannot be undone.** Public records cannot be edited or deleted. To correct a result, store a new one with `supersedes_id` in its metadata: until it is approved, only you see the correction.
-- What was rejected is private again, and so is what refers to it. You can use it, delete it or ask for its publication as below.
+- What was rejected or left out is private again, and so is what refers to it. You can use it, delete it or ask for its publication as below.
 
 A moderator can withdraw a public record, for example if its data turn out to be wrong. Reading it then raises `WithdrawnError`, with the `.reason`, and SamplerCache does not get its shots any more. If one of your private records refers to it, you can still use it, but not publish it.
 
@@ -94,14 +95,15 @@ for request in client.submitted_publications():       # pending ones, of all the
     for record in review.publication.records:
         content = review.read(record)                 # Collection, bytes or dict
 
-    client.approve(review)
+    client.approve(review)                            # all of it, or without some records:
+    client.approve(review, leave_out=[record_id], reason="Its circuit is missing")
     client.reject(request.id, reason="Not measured on this device")
 
 client.withdraw_records([record_id], reason="Wrong device")
 list(client.moderation_log())                         # who decided what, when and why
 ```
 
-Listing the pending requests first makes one for each account that stored something to be public, unless its last one still waits for your decision. `approve` publishes what `review` read, or raises an error. The records of a request can only be read through its review, and only while it is pending. You can approve your own requests, but everyone can see that you did. If other public records refer to one that you withdraw, the error names them: withdraw them as well, or use `leave_dependents=True`.
+Listing the pending requests first makes one for each account that stored something to be public, unless its last one still waits for your decision. `approve` publishes what `review` read, or raises an error. The records that refer to those in `leave_out` are left out as well. The records of a request can only be read through its review, and only while it is pending. You can approve your own requests, but everyone can see that you did. If other public records refer to one that you withdraw, the error names them: withdraw them as well, or use `leave_dependents=True`.
 
 `snippets/publishing.py` has an example for each side.
 

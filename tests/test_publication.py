@@ -53,6 +53,7 @@ REQUEST = {
     "reason": None,
     "decided_by_contributor": False,
     "n_records": 2,
+    "n_left_out": 0,
 }
 
 
@@ -117,7 +118,33 @@ def test_a_moderator_approves_what_they_read(client, httpx_mock):
     approved = client.approve(review)
     assert approved.decided_at is not None
     body = json.loads(httpx_mock.get_requests()[-1].content)
-    assert body == {"digest": "e" * 64, "reason": None}
+    assert body == {"digest": "e" * 64, "leave_out": [], "reason": None}
+
+
+def test_a_moderator_can_leave_records_out(client, httpx_mock):
+    request = f"{SERVER}/moderation/requests/request-1"
+    shown = {**REQUEST, "records": RECORDS, "digest": "e" * 64, "automatic": True}
+    httpx_mock.add_response(url=request, json=shown)
+    decided = {
+        **shown,
+        "state": "approved",
+        "decided_at": DATE,
+        "reason": "wrong device",
+        "records": RECORDS[:1],
+        "n_records": 1,
+        "n_left_out": 1,
+    }
+    httpx_mock.add_response(url=f"{request}/approve", json=decided)
+    review = client.review("request-1")
+    assert "pending automatic request of Ada" in str(review.publication)
+    approved = client.approve(review, leave_out=iter(["id-2"]), reason="wrong device")
+    body = json.loads(httpx_mock.get_requests()[-1].content)
+    assert body["leave_out"] == ["id-2"] and body["reason"] == "wrong device"
+    assert "1 records were left out: wrong device" in str(approved)
+    assert approved.left_out is None  # only its owner is told which ones
+    mine = {**decided, "left_out": ["id-2"]}
+    httpx_mock.add_response(url=f"{SERVER}/publications/request-1", json=mine)
+    assert client.publication("request-1").left_out == ["id-2"]
 
 
 def test_pending_requests_include_the_new_uploads(client, httpx_mock):
