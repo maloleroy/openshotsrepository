@@ -4,6 +4,7 @@ import random
 import sqlite3
 import stat
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -194,14 +195,13 @@ def test_damaged_files_are_never_served(tmp_path):
             content[i] = rng.randrange(256)
         path.write_bytes(content)
         store = LocalStore(path)
-        try:
+        answers = []
+        with suppress(LocalStoreError):
             runs = store.find(query)
             counts = {run.id: store.histogram(run).to_counts() for run in runs}
-            forms = {store.form(run) for run in runs}
-        except LocalStoreError:
-            errors += 1
-        else:
-            assert counts == expected and forms == {"form"}
+            answers.append((counts, {store.form(run) for run in runs}))
+        errors += not answers
+        assert answers in ([], [(expected, {"form"})])
     assert 50 < errors < 450
 
 

@@ -185,35 +185,41 @@ def test_forms_of_all_small_circuits():
 
 
 def measured(*steps, clbits: int = 1) -> QuantumCircuit:
-    """Circuit on 5 qubits: a list of (method name, *arguments)."""
+    """Circuit on 5 qubits: a list of (method, *arguments)."""
     circuit = QuantumCircuit(5, clbits)
-    for name, *arguments in steps:
-        QuantumCircuit.__getattribute__(circuit, name)(*arguments)
+    for method, *arguments in steps:
+        method(circuit, *arguments)
     return circuit
 
 
-SX, MEASURE = ("sx", 0), ("measure", 0, 0)
+SX, MEASURE = (QuantumCircuit.sx, 0), (QuantumCircuit.measure, 0, 0)
 
 
 @pytest.mark.parametrize(
     "first, second",
     [
-        ([("rz", 0.5, 0)], [("rz", 0.5 + 1e-15, 0)]),
-        ([("rz", 0.5, 0)], [("rz", 0.5 + 2 * math.pi, 0)]),
-        ([("rz", 0.5, 0)], [("p", 0.5, 0)]),
-        ([("cz", 0, 1)], [("cz", 0, 2)]),
-        ([("cz", 0, 1)], [("cz", 1, 0)]),  # the pulses may differ
-        ([SX], [("sx", 1)]),
-        ([SX], [SX, ("barrier", 0)]),
-        ([("barrier", 0, 1)], [("barrier", 0), ("barrier", 1)]),
-        ([("delay", 100, 0)], [("delay", 101, 0)]),
-        ([("delay", 100, 0)], [("delay", 100, 0, "ns")]),
-        ([SX], [SX, ("delay", 0, 0)]),
-        ([SX, ("rz", 0.5, 0)], [("rz", 0.5, 0), SX]),
-        ([("x", 0), ("x", 0)], []),
-        ([("id", 0)], []),
-        ([("reset", 0)], []),
-        ([MEASURE], [("measure", 1, 0)]),
+        ([(QuantumCircuit.rz, 0.5, 0)], [(QuantumCircuit.rz, 0.5 + 1e-15, 0)]),
+        ([(QuantumCircuit.rz, 0.5, 0)], [(QuantumCircuit.rz, 0.5 + 2 * math.pi, 0)]),
+        ([(QuantumCircuit.rz, 0.5, 0)], [(QuantumCircuit.p, 0.5, 0)]),
+        ([(QuantumCircuit.cz, 0, 1)], [(QuantumCircuit.cz, 0, 2)]),
+        (
+            [(QuantumCircuit.cz, 0, 1)],
+            [(QuantumCircuit.cz, 1, 0)],
+        ),  # the pulses may differ
+        ([SX], [(QuantumCircuit.sx, 1)]),
+        ([SX], [SX, (QuantumCircuit.barrier, 0)]),
+        (
+            [(QuantumCircuit.barrier, 0, 1)],
+            [(QuantumCircuit.barrier, 0), (QuantumCircuit.barrier, 1)],
+        ),
+        ([(QuantumCircuit.delay, 100, 0)], [(QuantumCircuit.delay, 101, 0)]),
+        ([(QuantumCircuit.delay, 100, 0)], [(QuantumCircuit.delay, 100, 0, "ns")]),
+        ([SX], [SX, (QuantumCircuit.delay, 0, 0)]),
+        ([SX, (QuantumCircuit.rz, 0.5, 0)], [(QuantumCircuit.rz, 0.5, 0), SX]),
+        ([(QuantumCircuit.x, 0), (QuantumCircuit.x, 0)], []),
+        ([(QuantumCircuit.id, 0)], []),
+        ([(QuantumCircuit.reset, 0)], []),
+        ([MEASURE], [(QuantumCircuit.measure, 1, 0)]),
     ],
 )
 def test_near_misses_have_other_forms(first, second):
@@ -264,30 +270,39 @@ def test_text_is_the_documented_one():
 
 
 def test_place_of_results_is_kept_apart():
-    first = measured(("measure", 0, 0), ("measure", 3, 1), clbits=3)
-    second = measured(("measure", 3, 2), ("measure", 0, 1), clbits=3)
+    first = measured(
+        (QuantumCircuit.measure, 0, 0), (QuantumCircuit.measure, 3, 1), clbits=3
+    )
+    second = measured(
+        (QuantumCircuit.measure, 3, 2), (QuantumCircuit.measure, 0, 1), clbits=3
+    )
     assert form(first).text == form(second).text
     assert form(first).outputs == ((0, 0), (3, 0), None)
     assert form(second).outputs == (None, (0, 0), (3, 0))
-    twice = measured(("measure", 0, 1), ("x", 0), ("measure", 0, 0), clbits=2)
+    twice = measured(
+        (QuantumCircuit.measure, 0, 1),
+        (QuantumCircuit.x, 0),
+        (QuantumCircuit.measure, 0, 0),
+        clbits=2,
+    )
     assert form(twice).outputs == ((0, 1), (0, 0))
 
 
 def test_free_diagonal_gates_before_the_final_measurement():
     plain = form(measured(SX, MEASURE), FREE)
-    rz, s = ("rz", 0.5, 0), ("s", 0)
+    rz, s = (QuantumCircuit.rz, 0.5, 0), (QuantumCircuit.s, 0)
     assert form(measured(SX, rz, MEASURE), FREE) == plain
-    assert form(measured(SX, rz, rz, MEASURE, ("barrier", 0)), FREE).hash == (
-        form(measured(SX, MEASURE, ("barrier", 0)), FREE).hash
-    )
+    assert form(
+        measured(SX, rz, rz, MEASURE, (QuantumCircuit.barrier, 0)), FREE
+    ).hash == (form(measured(SX, MEASURE, (QuantumCircuit.barrier, 0)), FREE).hash)
     for kept in (
         [rz, SX, MEASURE],  # changes the result
         [SX, s, MEASURE],  # takes time, or may: the target does not have it
-        [SX, rz, ("barrier", 0), MEASURE],  # not directly before
-        [SX, rz, ("delay", 100, 0), MEASURE],
+        [SX, rz, (QuantumCircuit.barrier, 0), MEASURE],  # not directly before
+        [SX, rz, (QuantumCircuit.delay, 100, 0), MEASURE],
         [SX, rz, MEASURE, SX],  # changes the phase of the last pulse
         [SX, rz],
-        [SX, ("rz", 0.5, 1), MEASURE],
+        [SX, (QuantumCircuit.rz, 0.5, 1), MEASURE],
     ):
         circuit = measured(*kept)
         assert form(circuit, FREE) == form(circuit) != plain
