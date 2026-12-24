@@ -19,17 +19,30 @@ from qiskit_ibm_runtime.fake_provider import FakeManilaV2
 from qiskit_ibm_runtime.options import SamplerOptions
 
 from openshots.samplers import (
+    IBM_CLIENT_SIDE,
     IGNORED_OPTIONS,
     RELEVANT_OPTIONS,
     UNSUPPORTED_OPTIONS,
     _leaves,
     canonical_text,
+    class_path,
     free_gates,
     inspect_sampler,
     read_options,
 )
 
 BACKEND = FakeManilaV2()
+SENDS_DEFAULTS = class_path(SamplerV2(BACKEND)) in IBM_CLIENT_SIDE
+"""Newer versions of the runtime replace the options that are not set by their own
+defaults, and send them. There, leaving an option out is the same as giving this value."""
+provider_defaults = pytest.mark.skipif(
+    SENDS_DEFAULTS, reason="this version of qiskit-ibm-runtime sends its own defaults"
+)
+
+
+def values(sampler: Any) -> dict[str, Any]:
+    options = sampler.options
+    return options.model_dump() if SENDS_DEFAULTS else asdict(options)
 
 
 def text(options: dict[str, Any] | None = None) -> str:
@@ -39,6 +52,7 @@ def text(options: dict[str, Any] | None = None) -> str:
     return canonical_text(canonical)
 
 
+@provider_defaults
 def test_canonical_form_lists_the_options_that_are_set():
     options = {
         "dynamical_decoupling": {"enable": True, "sequence_type": "XY4"},
@@ -59,7 +73,7 @@ def test_canonical_form_lists_the_options_that_are_set():
 def test_every_option_of_the_installed_runtime_is_classified():
     # If this fails after an upgrade of qiskit-ibm-runtime, decide for each new option
     # whether it can change the measured distribution, and add it to one of the lists.
-    paths = {path for path, _ in _leaves(asdict(SamplerOptions()))}
+    paths = {path for path, _ in _leaves(values(SamplerV2(BACKEND)))}
     assert paths <= RELEVANT_OPTIONS | IGNORED_OPTIONS | UNSUPPORTED_OPTIONS
     assert not RELEVANT_OPTIONS & IGNORED_OPTIONS
     assert not RELEVANT_OPTIONS & UNSUPPORTED_OPTIONS
@@ -67,7 +81,7 @@ def test_every_option_of_the_installed_runtime_is_classified():
 
 
 @pytest.mark.parametrize(
-    "section, name, values",
+    "section, name, choices",
     [
         ("dynamical_decoupling", "enable", (False, True)),
         ("dynamical_decoupling", "sequence_type", ("XX", "XpXm", "XY4")),
@@ -84,11 +98,12 @@ def test_every_option_of_the_installed_runtime_is_classified():
         ("execution", "meas_type", ("classified", "kerneled", "avg_kerneled")),
     ],
 )
-def test_relevant_options_must_be_equal(section, name, values):
-    # Leaving an option out is not the same as giving any value, even the default one.
-    texts = [text(), *(text({section: {name: value}}) for value in values)]
+def test_relevant_options_must_be_equal(section, name, choices):
+    texts = [text({section: {name: value}}) for value in choices]
     assert len(set(texts)) == len(texts)
-    assert texts == [text(), *(text({section: {name: value}}) for value in values)]
+    assert texts == [text({section: {name: value}}) for value in choices]
+    # Leaving an option out is not the same as giving any value, even the default one.
+    assert SENDS_DEFAULTS or text() not in texts
 
 
 @pytest.mark.parametrize(
@@ -109,8 +124,16 @@ def test_ignored_options_do_not_matter(options):
         ({"experimental": {"image": "runtime:1"}}, "experimental"),
         ({"experimental": {"execution": {"fast": True}}}, "experimental"),
         ({"simulator": {"seed_simulator": 1}}, "simulator.seed_simulator"),
-        ({"simulator": {"noise_model": {"errors": []}}}, "simulator.noise_model"),
-        ({"simulator": {"basis_gates": ["cx"]}}, "simulator.basis_gates"),
+        pytest.param(
+            {"simulator": {"noise_model": {"errors": []}}},
+            "simulator.noise_model",
+            marks=provider_defaults,
+        ),
+        pytest.param(
+            {"simulator": {"basis_gates": ["cx"]}},
+            "simulator.basis_gates",
+            marks=provider_defaults,
+        ),
     ],
 )
 def test_options_that_cannot_be_compared_prevent_reuse(options, path):
@@ -120,6 +143,7 @@ def test_options_that_cannot_be_compared_prevent_reuse(options, path):
     assert setup.options is None and setup.problem is not None
 
 
+@provider_defaults
 @pytest.mark.parametrize("value", [None, False, "new"])
 def test_unknown_option_of_a_newer_runtime_prevents_reuse(value):
     @pydantic_dataclass
@@ -137,17 +161,17 @@ def test_unknown_option_of_a_newer_runtime_prevents_reuse(value):
     assert isinstance(problem, str) and "future.turbo is unknown" in problem
 
 
+@provider_defaults
 def test_other_version_of_the_option_schema_does_not_match():
     sampler = SamplerV2(BACKEND)
-    values = asdict(sampler.options)
-    assert values["_VERSION"] == 2
+    assert values(sampler)["_VERSION"] == 2
     options = read_options(sampler)
     assert isinstance(options, dict) and options["options"] == {"_VERSION": 2}
 
 
 def test_client_side_sampler_of_newer_runtimes():
     # The locked version of qiskit-ibm-runtime does not have this class.
-    values = {
+    dumped = {
         "default_shots": 4096,
         "dynamical_decoupling": {"enable": False, "sequence_type": "XX"},
         "twirling": {"enable_gates": None, "group": "pauli"},
@@ -158,7 +182,7 @@ def test_client_side_sampler_of_newer_runtimes():
     }
 
     class Sampler:
-        options = SimpleNamespace(model_dump=lambda: copy.deepcopy(values))
+        options = SimpleNamespace(model_dump=lambda: copy.deepcopy(dumped))
 
         def backend(self):
             return BACKEND
@@ -174,7 +198,7 @@ def test_client_side_sampler_of_newer_runtimes():
         "twirling.group": "pauli",
         "execution.init_qubits": True,
     }
-    values["environment"]["image"] = "runtime:2"
+    dumped["environment"]["image"] = "runtime:2"
     assert read_options(Sampler()) == "the option environment.image is set"
 
 

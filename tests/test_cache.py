@@ -81,26 +81,27 @@ def no_network(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 # The problems that this cache must not have.
 
 
+def ibm_sampler(backend=None, **options) -> SamplerV2:
+    """The real class with real options, but its jobs run on a stand-in.
+
+    An account is needed to load a real device, so that it is replaced as well.
+    """
+    sampler = SamplerV2(FakeManilaV2(), options=options)
+    sampler._backend = backend or IBMBackend()  # pyright: ignore[reportAttributeAccessIssue]
+    sampler.run = Device().run  # pyright: ignore[reportAttributeAccessIssue]
+    return sampler
+
+
 def test_results_measured_with_other_options_are_not_reused():
-    device = FakeManilaV2()
-    qc = transpile(circuit(), device)
-
-    def sampler(**options) -> SamplerV2:
-        real = SamplerV2(device, options=options)
-        # An account is needed to load a real device. The options are real.
-        real._backend = IBMBackend()  # pyright: ignore[reportAttributeAccessIssue]
-        real.run = Device().run  # pyright: ignore[reportAttributeAccessIssue]
-        return real
-
-    plain: dict[str, Any] = {}
+    qc = transpile(circuit(), FakeManilaV2())
     decoupled = {"dynamical_decoupling": {"enable": True}}
     twirled = {"twirling": {"enable_gates": True, "enable_measure": True}}
-    explicit = {"dynamical_decoupling": {"enable": False}}
-    for options in (plain, decoupled, twirled, explicit):
-        assert not (job := SamplerCache(sampler(**options)).run(qc)).from_cache
-        job.result()
-    for options in (plain, decoupled, twirled, explicit):
-        assert SamplerCache(sampler(**options)).run(qc).from_cache
+    spaced = {"execution": {"rep_delay": 0.0005}}
+    for reused in (False, True):
+        for options in ({}, decoupled, twirled, spaced):
+            job = SamplerCache(ibm_sampler(**options)).run(qc)
+            job.result()
+            assert job.from_cache == reused
 
 
 def test_repeated_requests_do_not_return_the_same_shots():
@@ -400,7 +401,7 @@ def test_other_backends_and_widths_are_not_reused():
         (Device(simulator=True), {"options": {}}, "simulation_counts"),
         (Device(simulator=None), {"options": {}}, "unknown_counts"),
         (Device(), {}, "cannot be read"),
-        (SamplerV2(FakeManilaV2()), {}, "simulation_counts"),
+        (ibm_sampler(FakeManilaV2()), {}, "simulation_counts"),
     ],
 )
 def test_unsuitable_samplers_always_run(sampler, settings, reason, caplog):
