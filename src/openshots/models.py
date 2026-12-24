@@ -158,6 +158,20 @@ class Collection:
         )
 
 
+def _reordered_bits(circuit: Any) -> str:
+    """Comment on the positions of bits, for registers that do not follow their order.
+
+    OpenQASM only knows the registers. Without this comment, circuits that use other
+    qubits or give other counts would have the same text.
+    """
+    comment = ""
+    for name, registers in (("qubits", circuit.qregs), ("clbits", circuit.cregs)):
+        places = [circuit.find_bit(bit).index for reg in registers for bit in reg]
+        if places != sorted(places):
+            comment += f"// positions of the {name} of the registers: {places}\n"
+    return comment
+
+
 def circuit_fingerprint(circuit: Any) -> tuple[bytes, str, str, str]:
     """QASM3 fingerprint, or an explicitly labeled QPY-byte fingerprint."""
     from qiskit import QuantumCircuit, qpy
@@ -171,7 +185,8 @@ def circuit_fingerprint(circuit: Any) -> tuple[bytes, str, str, str]:
     if circuit.num_parameters:
         raise ValueError("bind circuit parameters before storing or querying")
     try:
-        return dumps(circuit).encode("utf-8"), "qasm3-sha256-v1", "qasm3", "text/plain"
+        text = dumps(circuit) + _reordered_bits(circuit)
+        return text.encode("utf-8"), "qasm3-sha256-v1", "qasm3", "text/plain"
     except QASM3ExporterError:
         from io import BytesIO
 

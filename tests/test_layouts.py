@@ -5,18 +5,22 @@ results of one for the other. The counts must then come back in the bits of the
 circuit that was asked for. The reference used here is what each qubit gave.
 """
 
+import hashlib
 import random
 from collections import Counter
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
 import pytest
 from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+from qiskit.circuit import Clbit, Qubit
+from qiskit.qasm3 import dumps
 
 from openshots import SearchReport, fields, ideal, layouts, results, results_int, search
 from openshots.circuits import physical_form
 from openshots.local import LocalStore
-from openshots.models import Shot
+from openshots.models import Shot, circuit_to_hash
 from tests.stand_ins import Device, FakeServer, cache, counts
 
 type Places = list[int | None]
@@ -402,3 +406,54 @@ def test_orders_between_other_measurements_do_not_exist():
         ((a, a), (a, None)),
     ]:
         assert layouts.bit_order(stored, wanted) is None
+
+
+def crossed(kind: str, places: list[int]) -> QuantumCircuit:
+    """A register over bits taken in the given order. OpenQASM does not show it."""
+    bits = [Clbit() for _ in places]
+    qubits = [Qubit() for _ in places]
+    of_bits, of_qubits = [
+        [items[i] for i in places] if kind == name else items
+        for name, items in (("clbits", bits), ("qubits", qubits))
+    ]
+    qc = QuantumCircuit(qubits, bits)
+    q, c = (
+        QuantumRegister(bits=of_qubits, name="q"),
+        ClassicalRegister(bits=of_bits, name="c"),
+    )
+    qc.add_register(q)
+    qc.add_register(c)
+    qc.x(q[0])
+    qc.measure(q, c)
+    return qc
+
+
+@pytest.mark.parametrize("kind", ["clbits", "qubits"])
+def test_exact_circuits_have_their_bits_at_the_same_places(kind, tmp_path):
+    plain, other = crossed(kind, [0, 1, 2]), crossed(kind, [2, 0, 1])
+    assert dumps(plain) == dumps(other)
+    assert circuit_to_hash(plain) == hashlib.sha256(dumps(plain).encode()).hexdigest()
+    assert circuit_to_hash(other) == circuit_to_hash(crossed(kind, [2, 0, 1]))
+    assert (
+        len({circuit_to_hash(qc) for qc in (plain, other, crossed(kind, [2, 1, 0]))})
+        == 3
+    )
+    server = FakeServer()
+    for exact in (None, server.client()):
+        store = LocalStore(tmp_path / f"{exact is None}.sqlite3")
+        sampler = cache(
+            Device(), exact, store=store, match="exact", publish=exact is not None
+        )
+        assert sampler.run(plain, shots=50).result()[0].data.c.get_counts() == {
+            "001": 50
+        }
+        again = replace(sampler)
+        assert again.run(plain, shots=50).from_cache
+        job = again.run(other, shots=50)
+        assert not job.from_cache
+        assert job.result()[0].data.c.get_counts() == {"001": 50}
+    client = server.client()
+    query = results(client).filter(circuit=other)
+    assert list(query) == [{format(1 << 2, "03b") if kind == "clbits" else "001": 50}]
+    for each in (plain, other):
+        assert results(client).filter(circuit=each).count() == 1

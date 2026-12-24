@@ -146,7 +146,7 @@ SamplerCache and searches accept the same `match`:
 
 | `match` | Two circuits are the same if | Default for |
 | --- | --- | --- |
-| `"exact"` | they are identical, including the names of the registers | searches |
+| `"exact"` | they are identical, including the names of the registers and the place of their bits | searches |
 | `"physical"` | they ask the hardware to do the same | SamplerCache |
 | `"ideal"` | they have the same results on a perfect machine | nothing |
 
@@ -199,6 +199,7 @@ The physical form is a text, hashed with SHA-256 (`osr-physical-v1`): a line `os
 
 ### Changes from earlier versions of 0.2
 
+- The hash of a circuit changes if its registers do not follow the order of its bits, as with `ClassicalRegister(bits=[b1, b0])`. It was the hash of a circuit with other counts. A comment with the positions now ends the OpenQASM text.
 - Searches with `match="physical"` or `"ideal"` return counts in the bits of the circuit that is given.
 - SamplerCache used the server of `OSR_SERVER_URL` by default, and published every new result. It now works on this machine only. Give `client` to look up on a server, and `publish=True` as well to publish.
 - `auto_store` only controls the local store.
