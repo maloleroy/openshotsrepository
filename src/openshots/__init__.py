@@ -6,6 +6,7 @@ A shared dynamic database of quantum computing circuit shots on real hardware.
 from openshots.cache import SamplerCache
 from openshots.client import OSRClient
 from openshots.equivalence import EquivalentProblem, EquivalentProblems, StateMapping
+from openshots.local import LocalStore, LocalStoreError
 from openshots.models import Collection, Shot, ShotMetadata
 from openshots.query import ResultsQuery, results, results_int
 
@@ -13,6 +14,8 @@ __all__ = [
     "Collection",
     "EquivalentProblem",
     "EquivalentProblems",
+    "LocalStore",
+    "LocalStoreError",
     "OSRClient",
     "ResultsQuery",
     "SamplerCache",

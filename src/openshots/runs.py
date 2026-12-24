@@ -3,9 +3,17 @@
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from openshots.replay import Histogram
+
+type Match = Literal["exact", "physical", "ideal"]
+"""How similar two circuits must be:
+
+- exact: identical, including the names of the registers;
+- physical: the hardware is asked to do the same, see `openshots.circuits`;
+- ideal: the same results on a perfect machine, see `openshots.ideal`.
+"""
 
 type Outputs = tuple[tuple[int, int] | None, ...]
 """For each classical bit, the measurement that sets it: a qubit, and the rank of the

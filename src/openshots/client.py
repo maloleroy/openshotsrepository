@@ -5,10 +5,12 @@ from __future__ import annotations
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import httpx
 
 from openshots.binary import encode_blocks, normalize
+from openshots.circuits import PHYSICAL_SCHEME, PhysicalForm, physical_form
 from openshots.equivalence import (
     EquivalentProblem,
     EquivalentProblems,
@@ -132,9 +134,32 @@ class OSRClient:
         return response.content
 
     def store_circuit(
-        self, circuit, *, problem_id=None, qaoa_p=None, data=None, idempotency_key=None
+        self,
+        circuit,
+        *,
+        problem_id=None,
+        qaoa_p=None,
+        data=None,
+        idempotency_key=None,
+        form: PhysicalForm | None = None,
     ):
+        """Store a bound circuit, with its physical form if it has one.
+
+        `form` replaces the form computed here, which assumes that no gate is free.
+        """
         payload, scheme, format, media_type = circuit_fingerprint(circuit)
+        form = form or physical_form(circuit)
+        physical = None
+        if form is not None:
+            document = self.store_artifact(
+                form.text.encode(), format=PHYSICAL_SCHEME, media_type="text/plain"
+            )
+            physical = {
+                "scheme": PHYSICAL_SCHEME,
+                "hash": document["sha256"],
+                "artifact_id": document["id"],
+                "outputs": form.outputs,
+            }
         artifact = self.store_artifact(payload, format=format, media_type=media_type)
         return self.create_resource(
             "circuits",
@@ -147,6 +172,7 @@ class OSRClient:
                 "problem_id": problem_id,
                 "qaoa_p": qaoa_p,
                 "data": {**(data or {}), "bound": True},
+                "physical": physical,
             },
             idempotency_key=idempotency_key,
         )
@@ -318,16 +344,31 @@ class OSRClient:
         return self.get_collection(shot_id).shot()
 
     def sample_cache(
-        self, *, backend: str, circuit_hash: str, n_qubits: int, shots: int, **filters
+        self,
+        *,
+        backend: str,
+        n_qubits: int,
+        shots: int,
+        sampler_options: Mapping[str, Any],
+        circuit_hash: str | None = None,
+        physical_hash: str | None = None,
+        **filters,
     ) -> dict:
+        """Draw shots at random among the published runs of a circuit.
+
+        Each call is a separate draw from the same runs: two calls can return the same
+        shots. SamplerCache does not use this method.
+        """
         return self._json(
             "POST",
             "/cache/sample",
             json={
                 "backend": backend,
                 "circuit_hash": circuit_hash,
+                "physical_hash": physical_hash,
                 "n_qubits": n_qubits,
                 "shots": shots,
+                "sampler_options": sampler_options,
                 **filters,
             },
         )

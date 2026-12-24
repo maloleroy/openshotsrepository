@@ -6,7 +6,7 @@ circuits can give very different results.
 """
 
 import hashlib
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Hashable, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import lru_cache
@@ -32,6 +32,8 @@ MAX_WORK = 1 << 29
 """Limit for one circuit: number of merged gates, times 2^qubits. About 4 seconds."""
 MAX_TOTAL_WORK = 1 << 31
 """Limit for all the circuits compared with one. About 15 seconds."""
+MAX_CIRCUITS = 200
+"""Number of different circuits compared with one."""
 
 DIAGONAL = frozenset(
     {"rz", "p", "u1", "z", "s", "sdg", "t", "tdg"}
@@ -305,6 +307,21 @@ class Comparison:
     target: PhysicalForm | None
     memory: Memory = field(default_factory=Memory)
     remaining: int = MAX_TOTAL_WORK
+    verdicts: dict[Hashable, Verdict] = field(default_factory=dict)
+    """Result for each circuit submitted to `check`."""
+
+    @property
+    def full(self) -> bool:
+        """Whether nothing else will be compared."""
+        checked = sum(v != Verdict.UNCHECKED for v in self.verdicts.values())
+        return self.remaining <= 0 or checked >= MAX_CIRCUITS
+
+    def check(self, key: Hashable, load: Callable[[], PhysicalForm | None]) -> Verdict:
+        """Compare a circuit, unless it was already submitted with this key."""
+        if key not in self.verdicts:
+            full = self.full
+            self.verdicts[key] = Verdict.UNCHECKED if full else self.verdict(load())
+        return self.verdicts[key]
 
     def verdict(self, form: PhysicalForm | None) -> Verdict:
         if form is None or self.target is None:
@@ -313,7 +330,8 @@ class Comparison:
             return Verdict.MATCH
         if self.remaining <= 0:
             return Verdict.UNCHECKED
-        expected, found = self._profile(self.target), self._profile(form)
+        expected = self._profile(self.target)
+        found = expected and self._profile(form)
         if expected is None or found is None:
             return Verdict.UNDECIDED
         self.remaining -= found.work
