@@ -9,8 +9,16 @@ Make sure the server is running:
 """
 
 import os
+import random
+from collections import Counter
 
 import pytest
+
+from openshots import LocalStore, Shot, results
+from openshots.models import circuit_to_hash
+from tests.stand_ins import Device, cache
+from tests.stand_ins import counts as joint_counts
+from tests.test_layouts import Places, by_qubit, circuit, shuffled
 
 # Skip all tests if server is not available
 pytestmark = pytest.mark.skipif(
@@ -216,6 +224,56 @@ def test_searches_by_match_level(client):
         if match == "ideal":
             assert query.report is not None and query.report.complete
             assert query.report.rejected == 1
+
+
+def test_counts_come_back_in_the_bits_of_the_circuit(client, tmp_path):
+    """Eleven qubits, several registers, and one classical bit that is never set."""
+    rng, angle = random.Random(3), random.uniform(0.5, 2.5)
+    places: Places = [*range(11), None]
+    published: Counter[frozenset[int]] = Counter()
+    hashes = []
+    for i, registers in enumerate([[3, 9], [12], [5, 1, 6]]):
+        layout = shuffled(rng, places)
+        qc = circuit(layout, registers, angle)
+        store = LocalStore(tmp_path / f"publisher{i}.sqlite3")
+        device = Device(seed=random.randrange(2**20), name="layouts")
+        sampler = cache(device, client, publish=True, auto_store=False, store=store)
+        # Different options: each run is measured instead of reusing the previous one.
+        sampler.options = {"run": i}
+        published += by_qubit(joint_counts(qc, sampler.run(qc, shots=100)), layout)
+        hashes.append(circuit_to_hash(qc))
+    wanted = shuffled(rng, places)
+    qc = circuit(wanted, [2, 7, 3], angle)
+    for match in ("physical", "ideal"):
+        query = results(client).filter(circuit=qc, match=match, backend="layouts")
+        assert query.count() == 3
+        assert by_qubit(query.concat(), wanted) == published
+        assert sum((by_qubit(found, wanted) for found in query), Counter()) == published
+        first = query.first()
+        assert isinstance(first, Shot) and first.metadata.bit_order is not None
+        # The record on the server is still in the bits of its own circuit.
+        stored = client.get_collection(first.id)
+        assert stored.bit_order is None and stored.values() != first.counts
+        assert sorted(stored.values().values()) == sorted(first.counts.values())
+        listed = client.iter_collections(circuit=qc, match=match, backend="layouts")
+        assert [c.metadata["circuit_hash"] for c in listed] == hashes[::-1]
+
+    received: Counter[frozenset[int]] = Counter()
+    for i in range(3):
+        store = LocalStore(tmp_path / f"reader{i}.sqlite3")
+        sampler = cache(
+            Device(name="layouts"),
+            client,
+            options={"run": i},
+            auto_store=i > 0,
+            store=store,
+        )
+        for shots in (30, 70):
+            job = sampler.run(qc, shots=shots)
+            assert job.from_cache
+            received += by_qubit(joint_counts(qc, job), wanted)
+        assert store.path.exists() == (i > 0)
+    assert received == published
 
 
 def test_sampling_on_the_server_requires_the_options(client):
