@@ -814,9 +814,10 @@ def test_results_do_not_show_the_order_of_measurement():
     assert re.search("01+0", text) and text != "".join(sorted(text))
 
 
-def test_private_runs_are_only_reused_with_their_account(tmp_path):
+@pytest.mark.parametrize("state", ["private", "pending"])
+def test_private_runs_are_only_reused_with_their_account(state, tmp_path):
     """The local file can be shared by several accounts, for example those of a test."""
-    server = FakeServer(state="private")
+    server = FakeServer(state=state)
     published(server, tmp_path, circuit())
     path = tmp_path / "shared.sqlite3"
     first, second = server.client(), server.client(KEY.replace("1", "4"))
@@ -834,7 +835,7 @@ def test_private_runs_are_only_reused_with_their_account(tmp_path):
     assert not reuses(None)
     source = cache(Device(), first, store=LocalStore(path)).run(circuit(), shots=10)
     ((run,),) = source.result()[0].metadata["osr"]["runs"]
-    assert (run["state"], run["contributor"]) == ("private", "someone")
+    assert (run["state"], run["contributor"]) == (state, "someone")
     content = path.read_bytes()
     assert KEY.encode() not in content and KEY[-64:].encode() not in content
     assert ACCOUNT.encode() in content
