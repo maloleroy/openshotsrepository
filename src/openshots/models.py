@@ -2,7 +2,7 @@
 
 import hashlib
 import math
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
@@ -27,14 +27,18 @@ class Record:
     kind: str
     """`collections`, `artifacts`, or the name of a resource."""
     state: str | None
-    """Who can read it: only its contributor if it is `private`, everyone if it is
-    `public`."""
+    """Who can read it: only its contributor if it is `private`, the moderators as well if
+    it is `pending`, and everyone if it is `public`."""
     contributor: str | None
     """Public name of the account that stored it."""
     published_at: datetime | None
     """When it became public."""
     created_at: datetime
     bytes: int
+    summary: Mapping[str, Any] = field(default_factory=dict)
+    """What a request for publication shows of it."""
+    metadata_fields: Sequence[str] = ()
+    """Names of its free metadata, in a request for publication."""
 
     @classmethod
     def read(cls, data: Mapping[str, Any]) -> "Record":
@@ -48,6 +52,8 @@ class Record:
             published_at=published and datetime.fromisoformat(published),
             created_at=datetime.fromisoformat(data["created_at"]),
             bytes=data["bytes"],
+            summary=data.get("summary") or {},
+            metadata_fields=data.get("metadata_fields") or (),
         )
 
 
@@ -107,7 +113,8 @@ class Collection:
 
     @property
     def state(self) -> str | None:
-        """Who can read it: `private` to its contributor, or `public`."""
+        """Who can read it: `private` to its contributor, `pending` a decision of the
+        moderators, or `public`."""
         return self.metadata.get("access", {}).get("state")
 
     @property

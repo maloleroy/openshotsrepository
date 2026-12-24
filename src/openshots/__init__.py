@@ -15,9 +15,11 @@ from openshots.errors import (
 from openshots.ideal import SearchReport
 from openshots.local import LocalStore, LocalStoreError
 from openshots.models import Collection, NewKey, Record, Shot, ShotMetadata
+from openshots.publication import LICENCE, Preview, Publication, Review
 from openshots.query import ResultsQuery, results, results_int
 
 __all__ = [
+    "LICENCE",
     "AuthenticationError",
     "Collection",
     "EquivalentProblem",
@@ -28,8 +30,11 @@ __all__ = [
     "NotAllowedError",
     "OSRClient",
     "OSRError",
+    "Preview",
+    "Publication",
     "Record",
     "ResultsQuery",
+    "Review",
     "SamplerCache",
     "SearchReport",
     "Shot",

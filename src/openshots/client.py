@@ -26,6 +26,7 @@ from openshots.models import (
     circuit_fingerprint,
     circuit_to_hash,
 )
+from openshots.publication import Preview, Publication, Review, read_artifact
 from openshots.runs import Match
 from openshots.samplers import name_of_backend
 
@@ -170,6 +171,104 @@ class OSRClient:
         """Abandon an upload that was not finished."""
         self.request("DELETE", f"/uploads/{upload_id}")
 
+    def preview_publication(
+        self, record_ids: Iterable[str], *, include_solutions: bool = False
+    ) -> Preview:
+        """List everything that publishing some of your records would make public.
+
+        This includes the records that they refer to, such as circuits, jobs and source
+        files. Solutions of the problems only are with `include_solutions`. Nothing is
+        sent to the moderators.
+        """
+        body = {"records": list(record_ids), "include_solutions": include_solutions}
+        data = self._json("POST", "/publications/preview", json=body)
+        return Preview.read(data, include_solutions)
+
+    def request_publication(
+        self, preview: Preview, *, licence: str, confirms_rights: bool, note: str = ""
+    ) -> Publication:
+        """Ask the moderators to make public, for good, what a preview lists.
+
+        With `licence="CC-BY-4.0"`, you accept that anyone can reuse these data with
+        credit to your public name. With `confirms_rights=True`, you confirm that you
+        have the right to publish them. `note` is for the moderators.
+
+        The records stay private until the decision, and you can use them, but not
+        delete them. Raises an error if they changed since the preview.
+        """
+        body = {
+            "records": preview.requested,
+            "include_solutions": preview.include_solutions,
+            "digest": preview.digest,
+            "licence": licence,
+            "confirms_rights": confirms_rights,
+            "note": note,
+        }
+        return Publication.read(self._json("POST", "/publications", json=body))
+
+    def my_publications(
+        self, *, state: str | None = None, limit: int | None = None
+    ) -> Iterator[Publication]:
+        """List your requests for publication, newest first, without their records."""
+        for found in self._pages("/publications", {"state": state, "limit": limit}):
+            yield Publication.read(found)
+
+    def publication(self, publication_id: str) -> Publication:
+        """State and records of one of your requests for publication."""
+        return Publication.read(self._json("GET", f"/publications/{publication_id}"))
+
+    def withdraw_publication(self, publication_id: str) -> Publication:
+        """Take back a pending request. Its records are private again."""
+        path = f"/publications/{publication_id}/withdraw"
+        return Publication.read(self._json("POST", path))
+
+    def submitted_publications(
+        self, *, state: str | None = "pending", limit: int | None = None
+    ) -> Iterator[Publication]:
+        """For moderators: list the requests of all the accounts, newest first."""
+        filters = {"state": state, "limit": limit}
+        for found in self._pages("/moderation/requests", filters):
+            yield Publication.read(found)
+
+    def review(self, publication_id: str) -> Review:
+        """For moderators: read a request and the content of its records."""
+        data = self._json("GET", f"/moderation/requests/{publication_id}")
+        return Review(Publication.read(data), self)
+
+    def approve(self, review: Review, *, reason: str | None = None) -> Publication:
+        """For moderators: make public, for good, exactly what was reviewed."""
+        request = review.publication
+        body = {"digest": request.digest, "reason": reason}
+        path = f"/moderation/requests/{request.id}/approve"
+        return Publication.read(self._json("POST", path, json=body))
+
+    def reject(self, publication_id: str, *, reason: str) -> Publication:
+        """For moderators: refuse a request. Its owner reads the reason."""
+        path = f"/moderation/requests/{publication_id}/reject"
+        return Publication.read(self._json("POST", path, json={"reason": reason}))
+
+    def withdraw_records(
+        self, record_ids: Iterable[str], *, reason: str, leave_dependents: bool = False
+    ) -> dict:
+        """For moderators: remove public records from what everyone can read.
+
+        Everyone who asks for them reads the reason. If other public records refer to
+        them, this raises an error that names them, unless `leave_dependents` is true.
+        The answer lists these `dependents`, the records that the withdrawn ones refer to
+        (`references_still_public`), and the results that were corrected by a withdrawn
+        one (`current_again`).
+        """
+        body = {
+            "records": list(record_ids),
+            "reason": reason,
+            "leave_dependents": leave_dependents,
+        }
+        return self._json("POST", "/moderation/withdrawals", json=body)
+
+    def moderation_log(self, *, limit: int | None = None) -> Iterator[dict]:
+        """For moderators: list all the decisions, newest first."""
+        yield from self._pages("/moderation/log", {"limit": limit})
+
     @staticmethod
     def _headers(idempotency_key):
         return (
@@ -246,14 +345,7 @@ class OSRClient:
         )
 
     def get_artifact(self, artifact_id: str) -> bytes:
-        import hashlib
-
-        response = self.request("GET", f"/artifacts/{artifact_id}")
-        if hashlib.sha256(response.content).hexdigest() != response.headers.get(
-            "X-Content-SHA256"
-        ):
-            raise ValueError("artifact checksum mismatch")
-        return response.content
+        return read_artifact(self, artifact_id)
 
     def store_circuit(
         self,
