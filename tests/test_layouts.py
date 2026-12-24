@@ -241,6 +241,29 @@ def test_the_circuits_used_here_have_one_physical_form():
     assert len({form.outputs for form in forms if form}) == 3
 
 
+def test_a_cache_that_stores_nothing_compares_what_it_keeps(tmp_path):
+    server = FakeServer()
+    qc = circuit(FIRST, [10])
+    same = qc.copy_empty_like()
+    same.barrier()  # another physical form, but the same results on a perfect machine
+    same.compose(qc, inplace=True)
+    publisher = LocalStore(tmp_path / "publisher.sqlite3")
+    settings: dict[str, Any] = {"publish": True, "store": publisher}
+    cache(Device(), server.client(), **settings).run(same, shots=100).result()
+    store = LocalStore(tmp_path / "mine" / "runs.sqlite3")
+    settings = {"auto_store": False, "store": store, "match": "ideal"}
+    sampler = cache(Device(), server.client(), **settings)
+    before = None
+    for _ in range(2):
+        job = sampler.run(qc, shots=50)
+        runs = job.result()[0].metadata["osr"]["runs"][0]
+        assert [run["match"] for run in runs] == ["ideal"]
+        # The second part comes from memory, without asking the server again.
+        assert before in (None, server.paths)
+        before = server.paths
+    assert not store.path.parent.exists()
+
+
 def test_a_moved_result_says_so_and_keeps_its_record():
     server = FakeServer()
     stored = publish(server, FIRST, [10])
@@ -274,7 +297,8 @@ def test_moved_results_are_still_checked(match, damage):
     found = server.client().iter_collections(
         circuit=circuit(FIRST[::-1], [10]), match=match
     )
-    with pytest.raises(ValueError, match="differ|overlap"):
+    message = "overlap" if damage == "chunks" else "totals differ"
+    with pytest.raises(ValueError, match=message):
         next(found).values()
 
 
@@ -327,6 +351,30 @@ def test_results_in_an_unknown_order_are_left_out(match, change, caplog):
     assert query.count() == 1 and query.report and query.report.complete
 
 
+@pytest.mark.parametrize("match", ["physical", "ideal"])
+@pytest.mark.parametrize(
+    "names", [["circuit_hash"], ["circuit_id"], ["circuit_hash", "circuit_id"]]
+)
+def test_results_of_a_circuit_that_is_not_theirs_are_left_out(match, names):
+    server = FakeServer()
+    publish(server, FIRST, [10])
+    larger = QuantumCircuit(9, 11)
+    larger.barrier()
+    larger.compose(circuit(FIRST, [10]), clbits=range(10), inplace=True)
+    other = server.client().store_circuit(larger)
+    values = {"circuit_hash": other["circuit_hash"], "circuit_id": other["id"]}
+    server.tamper = lambda path, item: (
+        item.update({name: values[name] for name in names})
+        if path == "collections"
+        else None
+    )
+    query = results(server.client()).filter(
+        circuit=circuit(FIRST[::-1], [10]), match=match
+    )
+    assert query.all() == [] and query.report
+    assert query.report.undecided == 1 and not query.report.complete
+
+
 @pytest.mark.parametrize("name, value", [("MAX_DOWNLOAD", 1), ("MAX_LISTED", 1)])
 @pytest.mark.parametrize("match", ["physical", "ideal"])
 def test_reading_circuits_is_bounded(match, name, value, monkeypatch, caplog):
@@ -357,9 +405,10 @@ def test_limits_count_the_results_that_are_returned(match):
         server.client().query_shots(circuit=wanted, match=match, limit=-1)
 
 
-def test_equal_circuits_need_no_simulation(monkeypatch):
+@pytest.mark.parametrize("name, value", [("MAX_WIRES", 2), ("MAX_CIRCUITS", 0)])
+def test_equal_circuits_need_no_simulation(name, value, monkeypatch):
     # Found even when nothing can be simulated, or among many newer results.
-    monkeypatch.setattr(ideal, "MAX_WIRES", 2)
+    monkeypatch.setattr(ideal, name, value)
     monkeypatch.setattr(search, "MAX_LISTED", 2)
     server = FakeServer()
     good = publish(server, FIRST, [10])

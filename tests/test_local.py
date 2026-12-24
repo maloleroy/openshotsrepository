@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from openshots.local import LocalStore, LocalStoreError, default_path
+from openshots.local import LocalStore, LocalStoreError, UnsavedRuns, default_path
 from openshots.replay import Histogram
 from openshots.runs import Query, Run
 
@@ -55,6 +55,26 @@ def test_stored_runs_come_back_unchanged(tmp_path):
     assert store.form(found[0]) == "form"
     assert store.form(found[1]) is None
     assert store.count() == 3
+
+
+def test_unsaved_runs_follow_those_of_the_file(tmp_path):
+    store = LocalStore(tmp_path / "runs.sqlite3")
+    store.add([make_run("a")], forms=["form"])
+    before = store.path.read_bytes()
+    runs = UnsavedRuns(store)
+    runs.add([make_run("b", shots=20), make_run("c")], forms=["form"])
+    runs.add([make_run("b", shots=30), make_run("d")])
+    found = runs.find(QUERY)
+    assert ids(found) == ["a", "b", "c", "d"]
+    a, b, c, d = (run.batch for run in found)
+    assert a < b == c < d
+    # A run that is already known keeps its counts.
+    assert [runs.histogram(run).shots for run in found] == [10, 20, 10, 10]
+    assert [runs.form(run) for run in found] == ["form"] * 4
+    store.path.unlink()
+    assert runs.form(found[1]) == "form" and not store.path.exists()
+    store.path.write_bytes(before)
+    assert ids(store.find(QUERY)) == ["a"]
 
 
 def test_every_condition_of_a_query_is_required(tmp_path):

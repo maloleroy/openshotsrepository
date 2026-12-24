@@ -102,10 +102,17 @@ class FakeServer:
                 chunk = self._upload(collection)["chunks"][int(index)]
                 return binary(bytes.fromhex(chunk))
             case "GET", ["collections"]:
-                items = self._search(dict(request.url.params))
-                for item in items:
+                filters = dict(request.url.params)
+                start = int(filters.pop("cursor", 0))
+                stop = start + int(filters.pop("limit"))
+                items = self._search(filters)
+                page = items[start:stop]
+                for item in page:
                     self.tamper("collections", item)
-                return httpx.Response(200, json={"items": items, "next_cursor": None})
+                following = str(stop) if stop < len(items) else None
+                return httpx.Response(
+                    200, json={"items": page, "next_cursor": following}
+                )
             case "GET", ["circuits", record]:
                 item = json.loads(json.dumps(self.records[record]))
                 self.tamper("circuits", item)
@@ -142,7 +149,6 @@ class FakeServer:
         return self.records.setdefault(record["id"], record)
 
     def _search(self, filters: dict[str, str]) -> list[dict[str, Any]]:
-        del filters["limit"]
         physical = filters.pop("physical_hash", None)
         options = filters.pop("sampler_options", None)
         kind = filters.pop("result_kind", None)
