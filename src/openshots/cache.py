@@ -27,6 +27,7 @@ from qiskit.providers import JobStatus
 
 from openshots.circuits import PhysicalForm, physical_form
 from openshots.client import OSRClient
+from openshots.errors import AuthenticationError
 from openshots.ideal import Comparison, Memory, Verdict, ideal_form
 from openshots.layouts import bit_order, move_shots, pack, unpack
 from openshots.local import LocalStore, UnsavedRuns
@@ -152,6 +153,9 @@ class Answer:
             {
                 "run_id": s.run.id,
                 "server": s.run.server,
+                # As they were when the run was copied from the server.
+                "state": s.run.details.get("state"),
+                "contributor": s.run.details.get("contributor"),
                 "match": self.point.similarity(s.run) or "ideal",
                 "shots": [s.start, s.stop],
                 "run_shots": s.run.shots,
@@ -168,9 +172,10 @@ class SamplerCache:
     """Wrap a sampler, and reuse the shots that it already measured.
 
     Results are kept in a private file on this machine, and nothing is sent anywhere.
-    With `client`, runs published on that server are used too, once they are checked;
-    they are as trustworthy as the people who can publish there. With `publish` as
-    well, new results are made public on the server, for good.
+    With `client`, the runs of that server are used too, once they are checked: your
+    own, if the client has an API key, and the public ones, which are as trustworthy as
+    their contributors. With `upload` as well, new results are stored on the server,
+    where they are private to your account.
 
     An object never hands out a shot twice: asking again for the same circuit gives
     other shots, from the sampler once the stored ones are used up. A new object starts
@@ -197,8 +202,9 @@ class SamplerCache:
     options: Mapping[str, Any] | None = None
     """Options of a sampler that openshots cannot read. List every one that can change
     the measured distribution."""
-    publish: bool = False
-    """Publish new results on the server of `client`. This cannot be undone."""
+    upload: bool = False
+    """Store new results on the server of `client`, which needs an API key. They are
+    private to your account. The cache never asks for their publication."""
     store: LocalStore = field(default_factory=LocalStore)
     _runs: UnsavedRuns = field(init=False, repr=False)
     """The local store, with the runs that `auto_store=False` keeps out of it."""
@@ -216,8 +222,8 @@ class SamplerCache:
     def __post_init__(self):
         if self.match not in get_args(Match.__value__):
             raise ValueError(f"match must be one of {get_args(Match.__value__)}")
-        if self.publish and self.client is None:
-            raise ValueError("publish=True needs a client: which server to publish on?")
+        if self.upload and (self.client is None or self.client.api_key is None):
+            raise ValueError("upload=True needs a client with an API key")
         self._runs = UnsavedRuns(self.store)
         if self.client is not None:
             self._server = ServerRuns(self.client)
@@ -276,7 +282,7 @@ class SamplerCache:
                 return CachedJob(self._v1_result(bound, answers), _from_cache=True)
         job = self.sampler.run(items, shots=shots, **kwargs)
 
-        def publish(result) -> None:
+        def upload(result) -> None:
             # V1 exposes quasi-probabilities instead of shots. They cannot be reused.
             if self.client is None:
                 return
@@ -296,7 +302,7 @@ class SamplerCache:
                 )
 
         return CachedJob(
-            _backend_job=job, _on_result=publish if self.publish and known else None
+            _backend_job=job, _on_result=upload if self.upload and known else None
         )
 
     def _v1_result(
@@ -476,10 +482,11 @@ class SamplerCache:
         return Point(circuit, form, exact, query, key)
 
     def _stored(self, point: Point) -> list[Run]:
-        server = None if self._server is None else self._server.url
-        return list(
-            self._matching(point, self._runs.find(point.query, server), self._runs)
-        )
+        server = account = None
+        if self._server is not None:
+            server, account = self._server.url, self._server.account
+        runs = self._runs.find(point.query, server, account)
+        return list(self._matching(point, runs, self._runs))
 
     def _matching(
         self, point: Point, runs: Iterable[Run], source: RunSource
@@ -508,7 +515,7 @@ class SamplerCache:
             ):
                 yield run
 
-    def _published(self, point: Point, server: ServerRuns) -> Iterator[Run]:
+    def _listed(self, point: Point, server: ServerRuns) -> Iterator[Run]:
         """Runs of a server that can answer a request, the closest ones first."""
         physical = None if point.form is None else point.form.hash
         same = replace(point.query, exact=point.exact, physical=physical)
@@ -526,18 +533,19 @@ class SamplerCache:
         """Copy the missing runs from the server, if it has enough.
 
         The copies fix the order in which these runs are used. In the local store, they
-        let a script be replayed whatever is published later, and without the server.
+        let a script be replayed whatever is added later, and without the server.
         """
         missing: dict[str, Run] = {}
         unused: dict[str, int] = {}
-        # Without its server, the cache still works.
+        # Without its server, the cache still works. With a wrong key, it does not: this
+        # is a mistake to correct before a new job is paid for.
         try:
             for key, point in points.items():
                 shortage = needed[key] - self._unused(pools[key])
                 known = {run.id for run in pools[key]}
                 if shortage <= 0:
                     continue
-                for run in self._published(point, server):
+                for run in self._listed(point, server):
                     if run.id not in known:
                         missing.setdefault(run.id, run)
                         # Several circuits of the call can use the same run.
@@ -549,6 +557,8 @@ class SamplerCache:
                 else:
                     return False
             histograms = [server.histogram(run) for run in missing.values()]
+        except AuthenticationError:
+            raise
         except (httpx.HTTPError, ValueError) as error:
             log.warning("OSR could not use the server %s: %s", server.url, error)
             return False
@@ -581,9 +591,9 @@ class SamplerCache:
         submitted: datetime,
         job_id: str | None,
     ) -> None:
-        """Store, and publish if asked, what the sampler has just measured."""
+        """Store, and upload if asked, what the sampler has just measured."""
         reusable = setup.problem is None
-        if not (self.publish or self.auto_store and reusable):
+        if not (self.upload or self.auto_store and reusable):
             return
         now = datetime.now(UTC)
         runs = []
@@ -611,11 +621,11 @@ class SamplerCache:
                 [(run, histogram) for run, histogram, _ in runs],
                 [form.text for _, _, form in runs if form is not None],
             )
-        if self.publish and self._server is not None:
+        if self.upload and self._server is not None:
             for (run, histogram, form), (circuit, shots), (_, execution) in zip(
                 runs, circuits, measured, strict=True
             ):
-                self._server.publish(
+                self._server.upload(
                     run,
                     histogram,
                     circuit,

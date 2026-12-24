@@ -1,8 +1,8 @@
-"""Public data models. Ingestion time and execution time are separate."""
+"""Data models. Ingestion time and execution time are separate."""
 
 import hashlib
 import math
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
@@ -16,8 +16,55 @@ from openshots.layouts import BitOrder, state_mover
 class Connection(Protocol):
     """What a collection needs from OSRClient to read its content."""
 
-    @property
-    def client(self) -> httpx.Client: ...
+    def request(self, method: str, path: str) -> httpx.Response: ...
+
+
+@dataclass(frozen=True)
+class Record:
+    """What a server says of a record of any kind, without its content."""
+
+    id: str
+    kind: str
+    """`collections`, `artifacts`, or the name of a resource."""
+    state: str | None
+    """Who can read it: only its contributor if it is `private`, the moderators as well if
+    it is `pending`, and everyone if it is `public`."""
+    contributor: str | None
+    """Public name of the account that stored it."""
+    published_at: datetime | None
+    """When it became public."""
+    created_at: datetime
+    bytes: int
+    summary: Mapping[str, Any] = field(default_factory=dict)
+    """What a request for publication shows of it."""
+    metadata_fields: Sequence[str] = ()
+    """Names of its free metadata, in a request for publication."""
+
+    @classmethod
+    def read(cls, data: Mapping[str, Any]) -> "Record":
+        access = data["access"]
+        published = access["published_at"]
+        return cls(
+            id=data["id"],
+            kind=data["kind"],
+            state=access["state"],
+            contributor=access["contributor"],
+            published_at=published and datetime.fromisoformat(published),
+            created_at=datetime.fromisoformat(data["created_at"]),
+            bytes=data["bytes"],
+            summary=data.get("summary") or {},
+            metadata_fields=data.get("metadata_fields") or (),
+        )
+
+
+@dataclass(frozen=True)
+class NewKey:
+    """An API key that was just created. `key` cannot be read again later."""
+
+    id: str
+    label: str
+    expires_at: datetime | None
+    key: str = field(repr=False)
 
 
 @dataclass
@@ -32,6 +79,9 @@ class ShotMetadata:
     provenance: dict[str, Any] = field(default_factory=dict)
     bit_order: BitOrder | None = None
     """See `Collection.bit_order`."""
+    state: str | None = None
+    """See `Collection.state`."""
+    contributor: str | None = None
 
 
 @dataclass
@@ -46,7 +96,7 @@ class Shot:
 
 @dataclass
 class Collection:
-    """Metadata and lazy, bounded-memory access to a published result."""
+    """Metadata and lazy, bounded-memory access to a result of the server."""
 
     metadata: dict[str, Any]
     """The stored record, which describes the circuit that was measured."""
@@ -60,6 +110,17 @@ class Collection:
     @property
     def id(self) -> str:
         return self.metadata["id"]
+
+    @property
+    def state(self) -> str | None:
+        """Who can read it: `private` to its contributor, `pending` a decision of the
+        moderators, or `public`."""
+        return self.metadata.get("access", {}).get("state")
+
+    @property
+    def contributor(self) -> str | None:
+        """Public name of the account that stored it."""
+        return self.metadata.get("access", {}).get("contributor")
 
     @property
     def weighted(self) -> bool:
@@ -85,8 +146,8 @@ class Collection:
         entries = 0
         total = 0
         for index in range(self.metadata["chunks"]):
-            response = self._client.client.get(f"/collections/{self.id}/chunks/{index}")
-            response.raise_for_status()
+            path = f"/collections/{self.id}/chunks/{index}"
+            response = self._client.request("GET", path)
             checksum = response.headers.get("X-Content-SHA256")
             if checksum is None:
                 raise ValueError("missing OSB1 checksum")
@@ -154,6 +215,8 @@ class Collection:
                 else None,
                 m,
                 self.bit_order,
+                self.state,
+                self.contributor,
             ),
         )
 

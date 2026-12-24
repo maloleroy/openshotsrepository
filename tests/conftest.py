@@ -12,3 +12,11 @@ def cache_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("OSR_CACHE_PATH", str(path))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
     return path
+
+
+@pytest.fixture(autouse=True)
+def no_server(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the integration tests use the server and the keys of the environment."""
+    if request.path.name != "test_integration.py":
+        monkeypatch.delenv("OSR_SERVER_URL", raising=False)
+        monkeypatch.delenv("OSR_API_KEY", raising=False)

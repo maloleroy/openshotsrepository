@@ -1,9 +1,9 @@
-"""Runs of an OSR server: checked before they are used, published on request.
+"""Runs of an OSR server: checked before they are used, uploaded on request.
 
-The checks establish that the records are consistent: the circuit is the one that was
-asked for, and the counts are those that the contributor sent. They cannot establish
-that the contributor measured them. Results from a server are as trustworthy as the
-people who can publish on it.
+A server only lists the runs of its caller and the public ones. The checks establish
+that the records are consistent: the circuit is the one that was asked for, and the
+counts are those that the contributor sent. They cannot establish that the contributor
+measured them. Public results are as trustworthy as their contributors.
 """
 
 import hashlib
@@ -19,6 +19,7 @@ from qiskit import QuantumCircuit
 
 from openshots.circuits import PhysicalForm, parse_form
 from openshots.client import OSRClient
+from openshots.keys import without_password
 from openshots.models import Collection
 from openshots.replay import MAX_RUN_SHOTS, Histogram
 from openshots.runs import Outputs, Query, Run
@@ -31,7 +32,7 @@ MAX_LISTED = 1000
 MAX_ENTRIES = 1_000_000
 """Largest number of different outcomes in a run that is used."""
 MAX_DOWNLOAD = 100_000_000
-"""Size of the circuits read for one lookup, in bytes. Anyone can publish large ones."""
+"""Size of the circuits read for one lookup, in bytes. Public ones can be large."""
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
@@ -58,7 +59,13 @@ class ServerRuns:
 
     @property
     def url(self) -> str:
-        return str(self.client.base_url).rstrip("/")
+        """Address of the server, without the password that it can have."""
+        return without_password(str(self.client.base_url)).rstrip("/")
+
+    @property
+    def account(self) -> str | None:
+        """ID of the account whose private runs the server can list."""
+        return self.client.account_id
 
     def find(self, query: Query) -> Iterator[Run]:
         """Runs accepted by the query whose circuit could be checked."""
@@ -140,14 +147,23 @@ class ServerRuns:
             outputs=circuit.form.outputs if circuit.form else None,
             shots=shots,
             server=self.url,
+            # Whatever is not known to be public stays with this account.
+            account=None if collection.state == "public" else self.account,
             executed_from=executed_at,
             executed_to=executed_at,
             calibration_id=record["calibration_id"],
-            details={"collection_id": collection.id, "circuit_id": circuit_id},
+            details={
+                "collection_id": collection.id,
+                "circuit_id": circuit_id,
+                "state": collection.state,
+                "contributor": collection.contributor,
+            },
         )
 
     def _read_circuit(self, circuit_id: str) -> ServerCircuit | None:
-        record = self.client.get_resource("circuits", circuit_id)
+        record = self.client.find_resource("circuits", circuit_id)
+        if record is None:
+            return None
         exact = record["circuit_hash"]
         if not self._check(record["fingerprint_artifact_id"], exact, keep=False):
             return None
@@ -176,7 +192,7 @@ class ServerRuns:
             self._documents[sha256] = text
         return True
 
-    def publish(
+    def upload(
         self,
         run: Run,
         histogram: Histogram,
@@ -189,7 +205,7 @@ class ServerRuns:
         execution: Mapping[str, Any],
         metadata: Mapping[str, Any],
     ) -> str:
-        """Make a run public, for good. Returns the ID of its collection."""
+        """Store a run, privately. Returns the ID of its collection."""
         record = self.client.store_circuit(circuit, form=form)
         created = self.client.create_resource(
             "executions",

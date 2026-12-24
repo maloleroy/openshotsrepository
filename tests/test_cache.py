@@ -26,10 +26,10 @@ from qiskit.providers import JobStatus
 from qiskit_ibm_runtime import SamplerV2
 from qiskit_ibm_runtime.fake_provider import FakeManilaV2
 
-from openshots import OSRClient
+from openshots import AuthenticationError, OSRClient
 from openshots.cache import CachedJob, CachedResult, SamplerCache, _joint_counts
 from openshots.local import LocalStore, LocalStoreError
-from tests.stand_ins import Device, FakeServer, cache, counts
+from tests.stand_ins import ACCOUNT, KEY, Device, FakeServer, cache, counts
 from tests.test_samplers import IBMBackend
 
 
@@ -128,7 +128,7 @@ def test_repeated_requests_do_not_return_the_same_shots():
 def test_data_of_a_server_is_only_used_if_the_server_is_given(no_network, tmp_path):
     server = FakeServer()
     private = LocalStore(tmp_path / "publisher.sqlite3")
-    publisher = cache(Device(), server.client(), publish=True, store=private)
+    publisher = cache(Device(), server.client(), upload=True, store=private)
     publisher.run(circuit()).result()
     assert no_network == []  # the fake server answers in memory
 
@@ -141,14 +141,14 @@ def test_data_of_a_server_is_only_used_if_the_server_is_given(no_network, tmp_pa
     assert no_network == []
 
 
-def test_nothing_is_published_by_default():
+def test_nothing_is_uploaded_by_default():
     server = FakeServer()
     sampler = cache(Device(), server.client())
     for _ in range(3):
         sampler.run(circuit()).result()
     assert set(server.paths) == {"GET collections"}
-    with pytest.raises(ValueError, match="which server"):
-        cache(Device(), publish=True)
+    with pytest.raises(ValueError, match="needs a client with an API key"):
+        cache(Device(), upload=True)
 
 
 def test_renaming_and_reordering_do_not_cause_a_miss():
@@ -430,7 +430,7 @@ def test_other_run_options_always_run_and_are_not_recorded(caplog):
     device = Device()
     cache(device).run(circuit()).result()
     server = FakeServer()
-    sampler = cache(device, server.client(), publish=True)
+    sampler = cache(device, server.client(), upload=True)
     job = sampler.run(circuit(), dry_run=True)
     job.result()
     assert not job.from_cache and LocalStore().count() == 1
@@ -482,7 +482,7 @@ def published(server: FakeServer, tmp_path: Path, qc: QuantumCircuit, **settings
     """Publish 100 shots from another machine."""
     store = LocalStore(tmp_path / "publisher.sqlite3")
     device = Device(seed=5)
-    sampler = cache(device, server.client(), publish=True, store=store, **settings)
+    sampler = cache(device, server.client(), upload=True, store=store, **settings)
     return counts(qc, sampler.run(qc, shots=100))
 
 
@@ -499,7 +499,7 @@ def test_published_runs_are_reused_and_replayed_without_the_server(match, tmp_pa
     assert job.from_cache and counts(circuit(), job) == expected
     origin = job.result()[0].metadata["osr"]
     assert origin["collection_ids"] == [[record["id"]]]
-    assert origin["runs"][0][0]["server"] == "http://fake"
+    assert origin["runs"][0][0]["server"] == "https://fake"
     server.requests.clear()
     job = cache(device, client, match=match).run(circuit(), shots=100)
     assert job.from_cache and counts(circuit(), job) == expected
@@ -526,7 +526,7 @@ def test_circuits_of_one_call_can_share_a_published_run(tmp_path):
 def test_own_published_runs_are_not_counted_twice():
     server = FakeServer()
     device = Device()
-    cache(device, server.client(), publish=True).run(circuit(), shots=100).result()
+    cache(device, server.client(), upload=True).run(circuit(), shots=100).result()
     assert len(server.collections()) == 1
     sampler = cache(device, server.client())
     assert not sampler.run(circuit(), shots=101).from_cache
@@ -542,7 +542,7 @@ def test_published_runs_complete_the_local_ones(tmp_path):
     job = cache(device, server.client()).run(circuit(), shots=130)
     assert job.from_cache
     runs = job.result()[0].metadata["osr"]["runs"][0]
-    assert [run["server"] for run in runs] == [None, "http://fake"]
+    assert [run["server"] for run in runs] == [None, "https://fake"]
     # Not enough runs: nothing is copied, and the sampler runs.
     assert not cache(device, server.client()).run(circuit(), shots=131).from_cache
 
@@ -667,7 +667,7 @@ def test_damaged_counts_of_a_server_are_not_used(tmp_path, caplog):
     upload = next(iter(server.uploads.values()))
     upload["chunks"][0] = upload["chunks"][0][:-2] + "ff"
     assert not cache(Device(), server.client()).run(circuit(), shots=100).from_cache
-    assert "could not use the server http://fake" in caplog.text
+    assert "could not use the server https://fake" in caplog.text
 
 
 def test_lookups_read_a_limited_amount_of_data(tmp_path, monkeypatch, caplog):
@@ -684,23 +684,23 @@ def test_lookups_read_a_limited_amount_of_data(tmp_path, monkeypatch, caplog):
 
 def test_unreachable_server_only_warns(no_network, caplog):
     device = Device()
-    sampler = cache(device, OSRClient("http://down.example"), publish=True)
+    sampler = cache(device, OSRClient("https://down.example", api_key=KEY), upload=True)
     job = sampler.run(circuit(), shots=16)
     assert not job.from_cache
     assert job.result() is job.result()
-    assert "could not use the server http://down.example" in caplog.text
+    assert "could not use the server https://down.example" in caplog.text
     assert "could not record this result" in caplog.text
-    # The result is stored locally before it is published.
+    # The result is stored locally before it is uploaded.
     assert cache(device).run(circuit(), shots=16).from_cache
 
 
-def test_simulator_results_are_labelled_when_published():
+def test_simulator_results_are_labelled_when_uploaded():
     server = FakeServer()
     sampler = SamplerCache(
         StatevectorSampler(seed=1),
         server.client(),
         _backend_name="statevector",
-        publish=True,
+        upload=True,
     )
     job = sampler.run(circuit(), shots=5)
     job.result()
@@ -741,7 +741,7 @@ def test_v1_samplers_reuse_the_shots_of_v2_samplers():
     assert not SamplerCache(V1Sampler()).run([bound], shots=10).from_cache
 
 
-def test_v1_quasi_probabilities_are_only_published_when_asked():
+def test_v1_quasi_probabilities_are_only_uploaded_when_asked():
     server = FakeServer()
     cache(V1Sampler(), server.client()).run([circuit()]).result()
     assert server.collections() == []
@@ -812,3 +812,79 @@ def test_results_do_not_show_the_order_of_measurement():
     data = cache(device).run(circuit(), shots=400).result()[0].data.alpha
     text = "".join(data.get_bitstrings())
     assert re.search("01+0", text) and text != "".join(sorted(text))
+
+
+@pytest.mark.parametrize("state", ["private", "pending"])
+def test_private_runs_are_only_reused_with_their_account(state, tmp_path):
+    """The local file can be shared by several accounts, for example those of a test."""
+    server = FakeServer(state=state)
+    published(server, tmp_path, circuit())
+    path = tmp_path / "shared.sqlite3"
+    first, second = server.client(), server.client(KEY.replace("1", "4"))
+
+    def reuses(client: OSRClient | None) -> bool:
+        sampler = cache(Device(), client, store=LocalStore(path))
+        return sampler.run(circuit(), shots=10).from_cache
+
+    assert reuses(first)
+    # The server lists nothing to the others: only the local copy could answer.
+    server.records.clear()
+    assert reuses(first)
+    assert not reuses(second)
+    assert not reuses(server.client(None))
+    assert not reuses(None)
+    source = cache(Device(), first, store=LocalStore(path)).run(circuit(), shots=10)
+    ((run,),) = source.result()[0].metadata["osr"]["runs"]
+    assert (run["state"], run["contributor"]) == (state, "someone")
+    content = path.read_bytes()
+    assert KEY.encode() not in content and KEY[-64:].encode() not in content
+    assert ACCOUNT.encode() in content
+
+
+def test_public_runs_are_reused_with_any_account(tmp_path):
+    server = FakeServer()
+    published(server, tmp_path, circuit())
+    store = LocalStore(tmp_path / "shared.sqlite3")
+    sampler = cache(Device(), server.client(), store=store)
+    assert sampler.run(circuit(), shots=10).from_cache
+    server.records.clear()
+    for client in (server.client(KEY.replace("1", "4")), server.client(None)):
+        sampler = cache(Device(), client, store=store)
+        assert sampler.run(circuit(), shots=10).from_cache
+
+
+@pytest.mark.parametrize("status", [404, 410])
+def test_a_run_whose_circuit_is_gone_does_not_stop_the_lookup(status, tmp_path):
+    server = FakeServer()
+    published(server, tmp_path / "1", circuit())
+    published(server, tmp_path / "2", renamed(), match="exact")
+    assert len(server.collections()) == 2
+    gone = server.collections()[-1]["circuit_id"]
+    answer = server.answer
+
+    def remove(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/circuits/{gone}":
+            return httpx.Response(status, json={"error": "gone", "reason": "wrong"})
+        return answer(request)
+
+    http = httpx.Client(transport=httpx.MockTransport(remove), base_url="https://fake")
+    client = OSRClient("https://fake", _client=http)
+    store = LocalStore(tmp_path / "reader.sqlite3")
+    sampler = cache(Device(), client, store=store)
+    assert sampler.run(circuit(), shots=100).from_cache
+    assert not sampler.run(circuit(), shots=1).from_cache
+
+
+def test_a_wrong_key_stops_before_a_job_is_submitted(httpx_mock):
+    httpx_mock.add_response(status_code=401, json={"error": "invalid API key"})
+    device = Device()
+    sampler = cache(device, OSRClient("https://server.example", api_key=KEY))
+    with pytest.raises(AuthenticationError, match="invalid API key"):
+        sampler.run(circuit(), shots=10)
+    assert device.calls == []
+
+
+def test_uploading_needs_a_key():
+    for client in (None, OSRClient("https://server.example")):
+        with pytest.raises(ValueError, match="needs a client with an API key"):
+            cache(Device(), client, upload=True)

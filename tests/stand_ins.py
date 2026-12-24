@@ -49,6 +49,11 @@ def counts(circuit: QuantumCircuit, job) -> dict[int, int]:
     return _joint_counts(circuit, job.result()[0].data, ())
 
 
+ACCOUNT = "11111111-1111-4111-8111-111111111111"
+KEY = f"osr_key_{ACCOUNT.replace('-', '')}_{'2' * 32}_{'3' * 64}"
+"""Looks like an API key, but no server knows it."""
+
+
 @dataclass
 class FakeServer:
     """In-memory server with the same answers as the real one, open to tampering."""
@@ -59,11 +64,17 @@ class FakeServer:
     requests: list[httpx.Request] = field(default_factory=list)
     tamper: Callable[[str, dict[str, Any]], None] = lambda path, item: None
     """Changes the JSON answers to GET requests."""
+    state: str = "public"
+    """State of what is uploaded, as if someone approved it at once."""
 
-    def client(self) -> OSRClient:
+    def client(self, api_key: str | None = KEY) -> OSRClient:
         transport = httpx.MockTransport(self.answer)
-        url = "http://fake"
-        return OSRClient(url, _client=httpx.Client(transport=transport, base_url=url))
+        url = "https://fake"
+        http = httpx.Client(transport=transport, base_url=url)
+        return OSRClient(url, _client=http, api_key=api_key)
+
+    def access(self) -> dict[str, Any]:
+        return {"state": self.state, "contributor": "someone", "published_at": None}
 
     @property
     def paths(self) -> Counter[str]:
@@ -140,6 +151,7 @@ class FakeServer:
             "sampler_options": None,
             "circuit_id": None,
             **upload,
+            "access": self.access(),
             "created_at": datetime.now().astimezone().isoformat(),
             "chunks": len(upload["chunks"]),
             "entries": len(entries),

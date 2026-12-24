@@ -1,4 +1,4 @@
-"""Search the published results of a circuit, or of the circuits similar to it."""
+"""Search the results of a circuit, or of the circuits similar to it."""
 
 import heapq
 import logging
@@ -44,7 +44,7 @@ def search(
     comparison = Comparison(ideal_form(circuit)) if match == "ideal" else None
     server = ServerRuns(client)
     verdicts: dict[tuple[str, str | None, int], tuple[Verdict, BitOrder | None]] = {}
-    # Other circuits, which anyone can publish, do not use up the limits of close ones.
+    # Other circuits, which can come from anyone, do not use up the limits of close ones.
     read, downloaded = Counter[bool](), Counter[bool]()
 
     def compare(

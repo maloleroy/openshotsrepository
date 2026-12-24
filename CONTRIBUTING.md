@@ -40,10 +40,12 @@ uv run ruff format src tests snippets
 Changes that affect how the client talks to the server also need the integration tests, against a server running locally:
 
 ```bash
-OSR_INTEGRATION_TESTS=1 OSR_SERVER_URL=http://localhost:8000 uv run pytest tests/test_integration.py
+OSR_INTEGRATION_TESTS=1 OSR_SERVER_URL=http://localhost:8000 \
+  OSR_API_KEY=... OSR_OTHER_API_KEY=... OSR_MODERATOR_API_KEY=... \
+  uv run pytest tests/test_integration.py
 ```
 
-Never run them against a shared server: they publish test records, and published records cannot be deleted.
+They need the keys of three accounts, which the [top of the file](tests/test_integration.py) explains how to create. Never run them against a shared server: they publish test records, and published records cannot be deleted.
 
 ### Commits and pull requests
 
@@ -66,6 +68,8 @@ AI tools are welcome, and the bar stays the same: a person must understand the c
 ## Contributing data
 
 There is no public server accepting submissions yet. If you have results to share, open an issue describing them, without attaching the data.
+
+On a server where you have an account, what you upload is private: you can use it without asking anyone. To publish it, you [send a request](API.md#making-your-data-public), and a moderator checks what follows.
 
 ### What we are looking for
 
@@ -93,13 +97,13 @@ If you don't know something, say so. A missing value is fine; a guessed one is n
 ### Before you submit
 
 - **Check that you have the right to publish the data.** Your employer, your co-authors, your hardware provider's terms or a pending patent may restrict it.
-- **Remove anything private.** Metadata is public too, including file names, paths and job tags.
-- **Treat publication as permanent.** Published records cannot be edited or deleted through the API. Corrections are added as new versions, and the old ones stay visible.
+- **Remove anything private.** Metadata is public too, including file names, paths and job tags. So are the circuits, jobs and source files of your results: the preview of a request lists them.
+- **Treat publication as permanent.** Published records cannot be edited or deleted. Corrections are added as new versions, and the old ones stay visible. If something should not have been published, a moderator can withdraw it, but others may already have copied it.
 
 ## Licensing
 
 - **Code:** contributions are made under the [Apache License 2.0](LICENSE), as described in its section 5.
-- **Data:** submissions are published under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) unless we agree on another open licence in the issue.
+- **Data:** submissions are published under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). A request for publication records that you accept it, and credits your public name.
 
 ## Questions and security
 
