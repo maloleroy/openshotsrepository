@@ -525,6 +525,7 @@ class SamplerCache:
         replayed whatever is published later, and without contacting the server.
         """
         missing: dict[str, Run] = {}
+        unused: dict[str, int] = {}
         # Without its server, the cache still works.
         try:
             for key, point in points.items():
@@ -533,9 +534,12 @@ class SamplerCache:
                 if shortage <= 0:
                     continue
                 for run in self._published(point, server):
-                    if run.id not in known and run.id not in missing:
-                        missing[run.id] = run
-                        shortage -= self._unused([run])
+                    if run.id not in known:
+                        missing.setdefault(run.id, run)
+                        # Several circuits of the call can use the same run.
+                        left = unused.setdefault(run.id, self._unused([run]))
+                        unused[run.id] = max(0, left - shortage)
+                        shortage -= left
                     if shortage <= 0:
                         break
                 else:

@@ -508,6 +508,21 @@ def test_published_runs_are_reused_and_replayed_without_the_server(match, tmp_pa
     assert not cache(device, match=match).run(circuit(), shots=100).from_cache
 
 
+def test_circuits_of_one_call_can_share_a_published_run(tmp_path):
+    server = FakeServer()
+    published(server, tmp_path, circuit())
+    folded = circuit()
+    folded.data.insert(1, folded.data[1])
+    folded.data.insert(1, folded.data[1])
+    sampler = cache(Device(), server.client(), match="ideal")
+    assert not sampler.run([circuit(), folded], shots=51).from_cache
+    job = sampler.run([circuit(), folded], shots=50)
+    assert job.from_cache
+    runs = [result.metadata["osr"]["runs"][0][0] for result in job.result()]
+    assert runs[0]["run_id"] == runs[1]["run_id"]
+    assert [run["shots"] for run in runs] == [[0, 50], [50, 100]]
+
+
 def test_own_published_runs_are_not_counted_twice():
     server = FakeServer()
     device = Device()
