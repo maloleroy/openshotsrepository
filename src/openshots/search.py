@@ -17,7 +17,7 @@ from openshots.ideal import Comparison, SearchReport, Verdict, ideal_form
 from openshots.models import Collection, circuit_to_hash
 from openshots.runs import Match
 from openshots.samplers import free_gates
-from openshots.server import MAX_LISTED, ServerRuns
+from openshots.server import MAX_DOWNLOAD, MAX_LISTED, ServerRuns
 
 log = logging.getLogger(__name__)
 
@@ -74,7 +74,7 @@ def _search_ideal(
             return Verdict.MATCH
         if record["circuit_id"] is None:
             return Verdict.UNDECIDED
-        if comparison.full:
+        if comparison.full or server.downloaded > MAX_DOWNLOAD:
             return Verdict.UNCHECKED
         found = server.circuit(record["circuit_id"])
         if found is None or found.exact != record["circuit_hash"]:

@@ -7,6 +7,7 @@ people who can publish on it.
 """
 
 import hashlib
+import logging
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -23,8 +24,14 @@ from openshots.replay import MAX_RUN_SHOTS, Histogram
 from openshots.runs import Outputs, Query, Run
 from openshots.samplers import canonical_text
 
+log = logging.getLogger(__name__)
+
 MAX_LISTED = 1000
 """Number of runs examined on a server for one circuit."""
+MAX_ENTRIES = 1_000_000
+"""Largest number of different outcomes in a run that is used."""
+MAX_DOWNLOAD = 100_000_000
+"""Size of the circuits read for one lookup, in bytes. Anyone can publish large ones."""
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
@@ -46,6 +53,8 @@ class ServerRuns:
     _documents: dict[str, str | None] = field(default_factory=dict)
     """Texts of the artifacts whose hash was checked. None for those not kept."""
     _collections: dict[str, Collection] = field(default_factory=dict)
+    downloaded: int = 0
+    """Total size of the circuits read until now."""
 
     @property
     def url(self) -> str:
@@ -67,7 +76,11 @@ class ServerRuns:
             calibration_id=query.calibration_id,
         )
         seen = set()
+        limit = self.downloaded + MAX_DOWNLOAD
         for collection in islice(listed, MAX_LISTED):
+            if self.downloaded > limit:
+                log.warning("OSR stopped a lookup on %s: too much data", self.url)
+                return
             run = self._read(collection)
             if run is not None and run.id not in seen and query.accepts(run):
                 seen.add(run.id)
@@ -99,6 +112,7 @@ class ServerRuns:
             or options is None
             or circuit_id is None
             or not 1 <= shots <= MAX_RUN_SHOTS
+            or record["entries"] > MAX_ENTRIES
         ):
             return None
         circuit = self.circuit(circuit_id)
@@ -155,6 +169,7 @@ class ServerRuns:
             keep or sha256 not in self._documents
         ):
             content = self.client.get_artifact(artifact_id)
+            self.downloaded += len(content)
             if hashlib.sha256(content).hexdigest() != sha256:
                 return False
             text = content.decode(errors="replace") if keep else None

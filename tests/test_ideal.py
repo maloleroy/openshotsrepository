@@ -13,6 +13,7 @@ from openshots.circuits import PhysicalForm, physical_form
 from openshots.ideal import (
     MAX_STEPS,
     MAX_WIRES,
+    STEP_WORK,
     TOLERANCE,
     Comparison,
     Distribution,
@@ -304,10 +305,12 @@ def test_work_is_limited_in_a_reproducible_way():
     circuits = [layered(random.Random(i), 6, 1) for i in range(6)]
     forms = [ideal_form(circuit) for circuit in circuits]
     sizes = [prepared.work for f in forms if f and (prepared := network(f))]
+    assert forms[0] is not None
+    reading = STEP_WORK * forms[0].text.count("\n")
     memory = Memory()
     for _ in range(2):
         # The second time, everything is remembered. The verdicts are the same.
-        limited = Comparison(forms[5], memory, remaining=sizes[0] + 1)
+        limited = Comparison(forms[5], memory, remaining=sizes[0] + reading + 1)
         assert [limited.verdict(form) for form in forms] == [
             Verdict.NO_MATCH,
             Verdict.NO_MATCH,

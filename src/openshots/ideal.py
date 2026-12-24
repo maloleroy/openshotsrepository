@@ -28,10 +28,13 @@ MAX_WIRES = 20
 """Largest number of qubits simulated, once those that cannot matter are removed. A
 qubit that is used again after a measurement or a reset counts once more."""
 MAX_STEPS = 20_000
+"""Largest number of instructions, before any is removed."""
+STEP_WORK = 1 << 10
+"""Cost of reading one instruction, in the unit of the limits below."""
 MAX_WORK = 1 << 29
-"""Limit for one circuit: number of merged gates, times 2^qubits. About 4 seconds."""
+"""Limit for one circuit: number of merged gates, times 2^qubits. About 5 seconds."""
 MAX_TOTAL_WORK = 1 << 31
-"""Limit for all the circuits compared with one. About 15 seconds."""
+"""Limit for all the circuits compared with one. About 20 seconds."""
 MAX_CIRCUITS = 200
 """Number of different circuits compared with one."""
 
@@ -194,10 +197,16 @@ def _extend(block: Block, gate: Block) -> Block:
     return Block(block.wires, result.reshape(size, size))
 
 
+def _length(form: PhysicalForm) -> int:
+    return form.text.count("\n")
+
+
 def network(form: PhysicalForm) -> Network | None:
     """Prepare the simulation of a circuit, or return None if it is too large."""
+    if _length(form) > MAX_STEPS:
+        return None
     steps = parse_form(form.text)
-    if steps is None or len(steps) > MAX_STEPS:
+    if steps is None:
         return None
     gates, outputs = _wire_steps(steps, form.outputs)
     gates = _useful(gates, outputs.values())
@@ -330,6 +339,8 @@ class Comparison:
             return Verdict.MATCH
         if self.remaining <= 0:
             return Verdict.UNCHECKED
+        # Circuits that turn out to be too large also have a cost.
+        self.remaining -= STEP_WORK * min(_length(form), MAX_STEPS)
         expected = self._profile(self.target)
         found = expected and self._profile(form)
         if expected is None or found is None:

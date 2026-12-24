@@ -598,6 +598,11 @@ def too_many_shots(path, item):
         item["shots"] = 10**15
 
 
+def too_many_entries(path, item):
+    if path == "collections":
+        item["entries"] = 10**9
+
+
 def other_total(path, item):
     if path == "collections":
         item["shots"] = 1000
@@ -622,6 +627,7 @@ def no_circuit(path, item):
         other_backend,
         other_kind,
         too_many_shots,
+        too_many_entries,
         other_total,
         no_circuit,
     ],
@@ -647,6 +653,18 @@ def test_damaged_counts_of_a_server_are_not_used(tmp_path, caplog):
     upload["chunks"][0] = upload["chunks"][0][:-2] + "ff"
     assert not cache(Device(), server.client()).run(circuit(), shots=100).from_cache
     assert "could not use the server http://fake" in caplog.text
+
+
+def test_lookups_read_a_limited_amount_of_data(tmp_path, monkeypatch, caplog):
+    server = FakeServer()
+    for i in range(5):
+        qc = circuit(0.1 * i)
+        published(server, tmp_path / str(i), qc)
+    monkeypatch.setattr("openshots.server.MAX_DOWNLOAD", 1)
+    sampler = cache(Device(), server.client(), match="ideal")
+    assert not sampler.run(circuit(2.0), shots=10).from_cache
+    assert server.paths["GET circuits"] == 1
+    assert "too much data" in caplog.text
 
 
 def test_unreachable_server_only_warns(no_network, caplog):
