@@ -160,3 +160,99 @@ def test_v2_cache_round_trip_and_autostore(client):
     rows = client.query_shots(backend=f"{backend}_sim")
     assert len(rows) == 1 and sum(rows[0].counts.values()) == 11
     assert rows[0].metadata.result_kind == "simulation_counts"
+
+
+def test_equivalent_problems_translate_states_and_objectives(client):
+    import random
+    from fractions import Fraction
+
+    rng = random.Random()
+    n = 7
+    pairs = [(i, j) for j in range(n) for i in range(j)]
+    # Random weights keep this run apart from the records of earlier ones.
+    weights = {pair: rng.randint(-(10**9), 10**9) for pair in pairs}
+    linear = [Fraction(rng.randint(-99, 99), 100) for _ in range(n)]
+    place = rng.sample(range(n), n)
+    flips = [rng.random() < 0.5 for _ in range(n)]
+    scale = Fraction(5, 4)
+
+    def cost(state: int) -> Fraction:
+        x = [state >> i & 1 for i in range(n)]
+        value = sum((a * b for a, b in zip(linear, x, strict=True)), Fraction(0))
+        return value + sum(w * x[i] * x[j] for (i, j), w in weights.items())
+
+    # The same problem over spins, with other variables, as a maximisation.
+    fields = [-a / 2 for a in linear]
+    for (i, j), w in weights.items():
+        fields[i] -= Fraction(w, 4)
+        fields[j] -= Fraction(w, 4)
+    sign = [-1 if flip else 1 for flip in flips]
+    spin_linear = {place[i]: -scale * sign[i] * fields[i] for i in range(n)}
+    spin_quadratic = {
+        (place[i], place[j]): -scale * sign[i] * sign[j] * Fraction(w, 4)
+        for (i, j), w in weights.items()
+    }
+
+    def gain(state: int) -> Fraction:
+        s = [1 - 2 * (state >> i & 1) for i in range(n)]
+        value = sum((h * s[i] for i, h in spin_linear.items()), Fraction(0))
+        return value + sum(w * s[i] * s[j] for (i, j), w in spin_quadratic.items())
+
+    def store(objective: dict) -> dict:
+        data = {"quadratic_objective": objective}
+        return client.create_resource(
+            "problems", {"kind": "test", "n_variables": n, "data": data}
+        )
+
+    first = store(
+        {
+            "form": "qubo",
+            "sense": "minimize",
+            "linear": [[i, float(a)] for i, a in enumerate(linear)],
+            "quadratic": [[i, j, w] for (i, j), w in weights.items()],
+        }
+    )
+    second = store(
+        {
+            "form": "ising",
+            "sense": "maximize",
+            "linear": [[i, float(h)] for i, h in spin_linear.items()],
+            "quadratic": [[i, j, float(w)] for (i, j), w in spin_quadratic.items()],
+        }
+    )
+    weights[0, 1] += 1
+    near_miss = store(
+        {
+            "form": "qubo",
+            "sense": "minimize",
+            "linear": [[i, float(a)] for i, a in enumerate(linear)],
+            "quadratic": [[i, j, w] for (i, j), w in weights.items()],
+        }
+    )
+    weights[0, 1] -= 1
+
+    found = client.equivalent_problems(first["id"])
+    assert [p.problem["id"] for p in found.problems] == [second["id"]]
+    assert near_miss["equivalence"]["canonical_hash"] != found.canonical_hash
+    by_hash = client.iter_resources("problems", canonical_hash=found.canonical_hash)
+    assert {p["id"] for p in by_hash} == {first["id"], second["id"]}
+
+    mapping = found.problems[0].mapping
+    for state in range(1 << n):
+        assert gain(mapping.apply(state)) == mapping.objective(cost(state))
+    back = client.equivalent_problems(second["id"]).problems[0].mapping
+    assert back == mapping.inverse()
+
+    # A solution of the first problem is a solution of the second one.
+    best = min(range(1 << n), key=cost)
+    assert gain(mapping.apply(best)) == max(map(gain, range(1 << n)))
+    solution = client.create_resource(
+        "solutions",
+        {
+            "problem_id": second["id"],
+            "state": mapping.apply(format(best, f"0{n}b")),
+            "status": "optimal",
+        },
+    )
+    stored = bytes.fromhex(solution["state"].removeprefix("\\x"))
+    assert int.from_bytes(stored, "little") == mapping.apply(best)
