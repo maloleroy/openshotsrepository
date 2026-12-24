@@ -25,3 +25,13 @@ def combined_counts(qc: QuantumCircuit, *, backend: str = "ibm_aachen"):
 
 def combined_counts_int(qc: QuantumCircuit, *, backend: str = "ibm_aachen"):
     return osr.results_int().filter(backend=backend, circuit=qc).concat()
+
+
+def results_of_similar_circuits(qc: QuantumCircuit):
+    """Results of any circuit with the same ideal distribution, on any backend.
+
+    Their noise differs: this gathers data to compare devices or compilations.
+    """
+    query = osr.results().filter(circuit=qc, match="ideal")
+    shots = query.all()
+    return shots, query.report  # says how many circuits could not be compared

@@ -1,20 +1,23 @@
 """HTTP API, immutable resources and chunked result transport."""
 
-from __future__ import annotations
-
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import httpx
 
 from openshots.binary import encode_blocks, normalize
+from openshots.circuits import PHYSICAL_SCHEME, PhysicalForm, physical_form
 from openshots.equivalence import (
     EquivalentProblem,
     EquivalentProblems,
     parse_mapping,
 )
+from openshots.ideal import SearchReport
 from openshots.models import Collection, Shot, circuit_fingerprint, circuit_to_hash
+from openshots.runs import Match
+from openshots.samplers import name_of_backend
 
 
 @dataclass
@@ -132,9 +135,32 @@ class OSRClient:
         return response.content
 
     def store_circuit(
-        self, circuit, *, problem_id=None, qaoa_p=None, data=None, idempotency_key=None
+        self,
+        circuit,
+        *,
+        problem_id=None,
+        qaoa_p=None,
+        data=None,
+        idempotency_key=None,
+        form: PhysicalForm | None = None,
     ):
+        """Store a bound circuit, with its physical form if it has one.
+
+        `form` replaces the form computed here, which assumes that no gate is free.
+        """
         payload, scheme, format, media_type = circuit_fingerprint(circuit)
+        form = form or physical_form(circuit)
+        physical = None
+        if form is not None:
+            document = self.store_artifact(
+                form.text.encode(), format=PHYSICAL_SCHEME, media_type="text/plain"
+            )
+            physical = {
+                "scheme": PHYSICAL_SCHEME,
+                "hash": document["sha256"],
+                "artifact_id": document["id"],
+                "outputs": form.outputs,
+            }
         artifact = self.store_artifact(payload, format=format, media_type=media_type)
         return self.create_resource(
             "circuits",
@@ -147,6 +173,7 @@ class OSRClient:
                 "problem_id": problem_id,
                 "qaoa_p": qaoa_p,
                 "data": {**(data or {}), "bound": True},
+                "physical": physical,
             },
             idempotency_key=idempotency_key,
         )
@@ -252,8 +279,7 @@ class OSRClient:
     def _pages(self, path, filters):
         filters = {k: v for k, v in filters.items() if v is not None}
         remaining = filters.pop("limit", None)
-        if remaining is not None and (type(remaining) is not int or remaining < 0):
-            raise ValueError("limit must be a nonnegative integer")
+        check_limit(remaining)
         seen = set()
         while remaining is None or remaining > 0:
             page = self._json(
@@ -276,7 +302,38 @@ class OSRClient:
             seen.add(cursor)
             filters["cursor"] = cursor
 
-    def iter_collections(self, *, circuit=None, circuit_hash=None, **filters):
+    def iter_collections(
+        self,
+        *,
+        circuit=None,
+        circuit_hash=None,
+        backend: Any = None,
+        match: Match = "exact",
+        report: SearchReport | None = None,
+        **filters,
+    ) -> Iterator[Collection]:
+        """List published results, newest first.
+
+        `match` says how similar to `circuit` the circuit of a result must be. States
+        are given in the classical bits of `circuit`: see `Collection.bit_order`. With
+        `physical` and `ideal`, results that cannot be compared are left out, with a
+        warning, and `report` receives the numbers of circuits compared or left out.
+        Without `circuit`, states are in the bits of the circuits that were measured.
+        `backend` is a name or a Qiskit backend, whose target says which gates are free
+        when circuits are compared as `physical`.
+        """
+        from openshots.search import search
+
+        if backend is not None:
+            filters["backend"] = name_of_backend(backend)
+            if filters["backend"] is None:
+                raise ValueError("backend must be a name, or a backend that has one")
+        if match != "exact":
+            if circuit is None or circuit_hash is not None:
+                raise ValueError(f"match={match!r} compares with circuit=, not a hash")
+            report = report or SearchReport()
+            yield from search(self, circuit, match, backend, filters, report)
+            return
         if circuit is not None:
             circuit_hash = circuit_to_hash(circuit)
         if circuit_hash is not None:
@@ -318,8 +375,20 @@ class OSRClient:
         return self.get_collection(shot_id).shot()
 
     def sample_cache(
-        self, *, backend: str, circuit_hash: str, n_qubits: int, shots: int, **filters
+        self,
+        *,
+        backend: str,
+        n_qubits: int,
+        shots: int,
+        circuit_hash: str,
+        sampler_options: Mapping[str, Any],
+        **filters,
     ) -> dict:
+        """Draw shots at random among the published runs of one exact circuit.
+
+        Each call is a separate draw from the same runs: two calls can return the same
+        shots. SamplerCache does not use this method.
+        """
         return self._json(
             "POST",
             "/cache/sample",
@@ -328,6 +397,7 @@ class OSRClient:
                 "circuit_hash": circuit_hash,
                 "n_qubits": n_qubits,
                 "shots": shots,
+                "sampler_options": sampler_options,
                 **filters,
             },
         )
@@ -337,6 +407,11 @@ class OSRClient:
             return self.client.get("/health").status_code == 200
         except httpx.RequestError:
             return False
+
+
+def check_limit(limit: Any) -> None:
+    if limit is not None and (type(limit) is not int or limit < 0):
+        raise ValueError("limit must be a nonnegative integer")
 
 
 _default_client: OSRClient | None = None

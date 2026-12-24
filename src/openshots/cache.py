@@ -1,25 +1,54 @@
-"""Qiskit sampler caching with exact shot counts, PUB shapes and joint registers."""
+"""A Qiskit sampler that reuses the shots already measured for a circuit."""
 
-from __future__ import annotations
-
+import inspect
+import json
 import logging
-from collections.abc import Callable
-from dataclasses import dataclass, field
-from typing import Any, Protocol
+import threading
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import KW_ONLY, dataclass, field, replace
+from datetime import UTC, datetime
+from typing import Any, Protocol, get_args, runtime_checkable
 from uuid import uuid4
 
 import httpx
-from qiskit.exceptions import QiskitError
+import numpy as np
+from numpy.typing import NDArray
+from qiskit import QuantumCircuit
+from qiskit.primitives import (
+    BaseSamplerV2,
+    BitArray,
+    DataBin,
+    PrimitiveResult,
+    SamplerPubResult,
+)
+from qiskit.primitives.containers.sampler_pub import SamplerPub
+from qiskit.providers import JobStatus
 
-from openshots.client import OSRClient, get_client
+from openshots.circuits import PhysicalForm, physical_form
+from openshots.client import OSRClient
+from openshots.ideal import Comparison, Memory, Verdict, ideal_form
+from openshots.layouts import bit_order, move_shots, pack, unpack
+from openshots.local import LocalStore, UnsavedRuns
 from openshots.models import circuit_to_hash
+from openshots.replay import Histogram, Slice, draw, plan
+from openshots.runs import Match, Query, Run, RunSource
+from openshots.samplers import Setup, canonical_text, inspect_sampler
+from openshots.server import ServerRuns
 
 log = logging.getLogger(__name__)
+
+type Shots = NDArray[np.uint8]
 
 
 class SamplerLike(Protocol):
     @property
     def run(self) -> Callable[..., Any]: ...
+
+
+@runtime_checkable
+class HasJobId(Protocol):
+    def job_id(self) -> str: ...
 
 
 @dataclass
@@ -37,24 +66,24 @@ class CachedJob:
             self._result = self._backend_job.result(*args, **kwargs)
             callback, self._on_result = self._on_result, None
             if callback is not None:
+                # The result was paid for: no failure to record it may lose it.
                 try:
                     callback(self._result)
-                except (httpx.HTTPError, ValueError, TypeError, QiskitError) as error:
-                    log.warning("OSR could not store sampler result: %s", error)
+                except Exception as error:
+                    log.warning("OSR could not record this result: %r", error)
         return self._result
 
     @property
-    def from_cache(self):
+    def from_cache(self) -> bool:
         return self._from_cache
 
-    def __getattr__(self, name) -> Any:
+    def __getattr__(self, name: str) -> Any:
+        # Providers add their own methods to jobs, which only getattr can forward.
         if self._backend_job is not None:
             return getattr(self._backend_job, name)
         if name == "job_id":
             return lambda: self._cache_job_id
         if name == "status":
-            from qiskit.providers import JobStatus
-
             return lambda: JobStatus.DONE
         if name in {"done", "in_final_state"}:
             return lambda: True
@@ -69,7 +98,7 @@ class CachedResult:
     metadata: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
-    def from_counts(cls, counts, shots=None):
+    def from_counts(cls, counts: Mapping[str, int], shots: int | None = None):
         total = sum(counts.values())
         if total <= 0 or (shots is not None and shots != total):
             raise ValueError("shots must equal the sum of positive counts")
@@ -81,322 +110,576 @@ class CachedResult:
         )
 
 
+@dataclass(frozen=True)
+class Point:
+    """A circuit to run, with bound parameters, and what can answer it."""
+
+    circuit: QuantumCircuit
+    form: PhysicalForm | None
+    exact: str | None
+    """Hash of the exact circuit, for a circuit without a physical form."""
+    query: Query
+    key: str
+    """Equal for the circuits that the same runs can answer."""
+
+    def similarity(self, run: Run) -> Match | None:
+        """Closest known relation between this circuit and that of a run."""
+        if self.exact is not None and run.exact == self.exact:
+            return "exact"
+        if self.form is not None and run.physical == self.form.hash:
+            return "physical"
+        return None
+
+
+@dataclass(frozen=True, eq=False)
+class Answer:
+    """Shots that answer a request, in the caller's order of classical bits."""
+
+    shots: Shots
+    slices: Sequence[Slice[Run]]
+    point: Point
+
+    @property
+    def collection_ids(self) -> list[str]:
+        """IDs of the runs, or of their collections for those that a server sent."""
+        return [
+            s.run.details.get("collection_id", s.run.id) if s.run.server else s.run.id
+            for s in self.slices
+        ]
+
+    def sources(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "run_id": s.run.id,
+                "server": s.run.server,
+                "match": self.point.similarity(s.run) or "ideal",
+                "shots": [s.start, s.stop],
+                "run_shots": s.run.shots,
+                "executed_from": s.run.executed_from
+                and s.run.executed_from.isoformat(),
+                "executed_to": s.run.executed_to and s.run.executed_to.isoformat(),
+            }
+            for s in self.slices
+        ]
+
+
 @dataclass
 class SamplerCache:
+    """Wrap a sampler, and reuse the shots that it already measured.
+
+    Results are kept in a private file on this machine, and nothing is sent anywhere.
+    With `client`, runs published on that server are used too, once they are checked;
+    they are as trustworthy as the people who can publish there. With `publish` as
+    well, new results are made public on the server, for good.
+
+    An object never hands out a shot twice: asking again for the same circuit gives
+    other shots, from the sampler once the stored ones are used up. A new object starts
+    again from the first ones, so a script that is run again gets the same results.
+    """
+
     sampler: SamplerLike
     client: OSRClient | None = None
     auto_store: bool = True
+    """Keep new results, and copies of those of a server, in the local store."""
     _backend_name: str | None = None
     executed_after: str | None = None
     executed_before: str | None = None
     calibration_id: str | None = None
+    """Only use runs linked to this calibration of the server."""
     result_kind: str | None = None
+    """What the sampler returns, if it cannot tell. Only hardware_counts are reused."""
+    _: KW_ONLY
+    match: Match = "physical"
+    """How similar two circuits must be to share their shots: `exact`, `physical`, or
+    `ideal`. With `ideal`, results can come from a circuit with other noise, such as
+    another compilation: they only estimate the same distribution on a perfect machine.
+    """
+    options: Mapping[str, Any] | None = None
+    """Options of a sampler that openshots cannot read. List every one that can change
+    the measured distribution."""
+    publish: bool = False
+    """Publish new results on the server of `client`. This cannot be undone."""
+    store: LocalStore = field(default_factory=LocalStore)
+    _runs: UnsavedRuns = field(init=False, repr=False)
+    """The local store, with the runs that `auto_store=False` keeps out of it."""
+    _server: ServerRuns | None = field(default=None, init=False, repr=False)
+    _after: datetime | None = field(default=None, init=False, repr=False)
+    _before: datetime | None = field(default=None, init=False, repr=False)
+    _used: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    """Number of shots of each run that this object already handed out."""
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False
+    )
+    _memory: Memory = field(default_factory=Memory, init=False, repr=False)
+    _explained: str | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
-        if self._backend_name is None:
-            self._backend_name = self._infer_backend_name()
-
-    def _backend(self):
-        for attr in ("backend", "_backend"):
-            obj = getattr(self.sampler, attr, None)
-            if callable(obj):
-                obj = obj()
-            if obj is not None:
-                return obj
-        return None
-
-    def _infer_backend_name(self):
-        obj = self._backend()
-        name = getattr(obj, "name", None)
-        if callable(name):
-            name = name()
-        return name if isinstance(name, str) else "unknown"
+        if self.match not in get_args(Match.__value__):
+            raise ValueError(f"match must be one of {get_args(Match.__value__)}")
+        if self.publish and self.client is None:
+            raise ValueError("publish=True needs a client: which server to publish on?")
+        self._runs = UnsavedRuns(self.store)
+        if self.client is not None:
+            self._server = ServerRuns(self.client)
+        # Reject invalid settings now rather than at the first call.
+        self._after = _time(self.executed_after)
+        self._before = _time(self.executed_before)
+        self._setup()
 
     @property
-    def osr_client(self):
-        return self.client or get_client()
+    def osr_client(self) -> OSRClient | None:
+        """The server given to this cache, if any."""
+        return self.client
 
-    def _origin(self):
-        if self.result_kind is not None:
-            return self.result_kind
-        from qiskit.primitives import StatevectorSampler
-
-        obj = self._backend()
-        if isinstance(self.sampler, StatevectorSampler) or type(
-            obj
-        ).__module__.startswith(
-            (
-                "qiskit.providers.fake_provider",
-                "qiskit_ibm_runtime.fake_provider",
-                "qiskit_aer",
-            )
-        ):
-            return "simulation_counts"
-        simulator = getattr(obj, "simulator", None)
-        configuration = getattr(obj, "configuration", None)
-        if callable(configuration):
-            simulator = getattr(configuration(), "simulator", simulator)
-        if simulator is True:
-            return "simulation_counts"
-        if simulator is False or type(self.sampler).__module__.startswith(
-            "qiskit_ibm_runtime"
-        ):
-            return "hardware_counts"
-        return "unknown_counts"
-
-    def _lookup(self, circuit, shots):
-        backend_name = self._backend_name
-        if (
-            self._origin() not in {"hardware_counts", "unknown_counts"}
-            or backend_name is None
-            or backend_name == "unknown"
-            or not 1 <= circuit.num_clbits <= 256
-        ):
-            return None
-        try:
-            fingerprint = circuit_to_hash(circuit)
-        except (QiskitError, ValueError, TypeError) as error:
-            log.debug("OSR cannot fingerprint this circuit: %s", error)
-            return None
-        try:
-            response = self.osr_client.sample_cache(
-                backend=backend_name,
-                circuit_hash=fingerprint,
-                n_qubits=circuit.num_clbits,
-                shots=shots,
-                executed_after=self.executed_after,
-                executed_before=self.executed_before,
-                calibration_id=self.calibration_id,
-            )
-        except httpx.HTTPError as error:
-            log.debug("OSR cache unavailable: %s", error)
-            return None
-        if not response["hit"]:
-            return None
-        counts = response["counts"]
-        if (
-            sum(counts.values()) != shots
-            or any(type(n) is not int or n <= 0 for n in counts.values())
-            or any(len(k) != circuit.num_clbits or set(k) - {"0", "1"} for k in counts)
-        ):
-            raise ValueError("invalid cache response")
-        return response
-
-    def run(self, circuits, *, shots=1024, **kwargs):
-        import inspect
-
-        from qiskit import QuantumCircuit
-        from qiskit.primitives import BaseSamplerV2
-
-        is_v2 = (
-            isinstance(self.sampler, BaseSamplerV2)
-            or "pubs" in inspect.signature(self.sampler.run).parameters
+    def _setup(self) -> Setup:
+        return inspect_sampler(
+            self.sampler,
+            backend_name=self._backend_name,
+            result_kind=self.result_kind,
+            declared=self.options,
         )
+
+    def run(self, circuits, *, shots: int = 1024, **kwargs) -> CachedJob:
+        """Run circuits like the wrapped sampler, or answer with stored shots.
+
+        A call is answered as a whole: if the shots of one circuit are missing, the
+        sampler runs them all, and no stored shot is used up. A call with other run
+        options than `shots` always goes to the sampler and is not recorded.
+        """
         items = [circuits] if isinstance(circuits, QuantumCircuit) else list(circuits)
         if not items:
             raise ValueError("at least one circuit is required")
         if type(shots) is not int or shots <= 0:
             raise ValueError("shots must be a positive integer")
-        if is_v2:
-            return self._run_v2(items, shots, kwargs)
-        # V1 binding is explicit; unsupported run options bypass cache.
-        bound = items
+        setup = self._setup()
+        if (
+            isinstance(self.sampler, BaseSamplerV2)
+            or "pubs" in inspect.signature(self.sampler.run).parameters
+        ):
+            return self._run_v2(items, shots, kwargs, setup)
+        return self._run_v1(items, shots, kwargs, setup)
+
+    def _run_v1(self, items, shots: int, kwargs, setup: Setup) -> CachedJob:
+        bound = [circuit.copy() for circuit in items]
         parameters = kwargs.get("parameter_values")
         if parameters is not None:
             if len(parameters) != len(items):
                 raise ValueError("parameter_values must match circuits")
             bound = [
-                qc.assign_parameters(values)
-                for qc, values in zip(items, parameters, strict=True)
+                circuit.assign_parameters(values)
+                for circuit, values in zip(items, parameters, strict=True)
             ]
-        hits = []
-        if not (set(kwargs) - {"parameter_values"}):
-            for qc in bound:
-                hit = self._lookup(qc, shots)
-                if hit is None:
-                    break
-                hits.append(hit)
-        if len(hits) == len(items):
-            distributions = [CachedResult.from_counts(h["counts"], shots) for h in hits]
-            return CachedJob(
-                CachedResult(
-                    [r.quasi_dists[0] for r in distributions],
-                    [
-                        {**r.metadata[0], "collection_ids": h["collection_ids"]}
-                        for r, h in zip(distributions, hits, strict=True)
-                    ],
-                ),
-                _from_cache=True,
-            )
+        known = self._known_call(set(kwargs) - {"parameter_values"})
+        if known:
+            answers = self._reuse([(circuit, shots) for circuit in bound], setup)
+            if answers is not None:
+                return CachedJob(self._v1_result(bound, answers), _from_cache=True)
         job = self.sampler.run(items, shots=shots, **kwargs)
 
-        def store(result):
-            # V1 exposes quasi distributions rather than raw joint observations.
-            for qc, dist in zip(bound, result.quasi_dists, strict=True):
-                circuit = self.osr_client.store_circuit(qc)
-                self.osr_client.store_collection(
+        def publish(result) -> None:
+            # V1 exposes quasi-probabilities instead of shots. They cannot be reused.
+            if self.client is None:
+                return
+            for circuit, dist in zip(bound, result.quasi_dists, strict=True):
+                record = self.client.store_circuit(circuit)
+                self.client.store_collection(
                     dict(dist),
                     metadata={
                         "result_kind": "quasi_probabilities",
-                        "n_qubits": qc.num_clbits,
-                        "backend": self._backend_name,
-                        "circuit_hash": circuit["circuit_hash"],
-                        "circuit_id": circuit["id"],
+                        "n_qubits": circuit.num_clbits,
+                        "backend": setup.backend,
+                        "circuit_hash": record["circuit_hash"],
+                        "circuit_id": record["id"],
                         "circuit_association": "confirmed",
                         "metadata": {"sampler": "V1", "requested_shots": shots},
                     },
                 )
 
         return CachedJob(
-            _backend_job=job, _on_result=store if self.auto_store else None
+            _backend_job=job, _on_result=publish if self.publish and known else None
         )
 
-    def _run_v2(self, items, shots, kwargs):
-        import numpy as np
-        from qiskit.primitives import (
-            BitArray,
-            DataBin,
-            PrimitiveResult,
-            SamplerPubResult,
-        )
-        from qiskit.primitives.containers.sampler_pub import SamplerPub
-
-        pubs = [SamplerPub.coerce(item, shots) for item in items]
-        bound_arrays = [pub.parameter_values.bind_all(pub.circuit) for pub in pubs]
-        hits = []
-        compatible = all(_register_bits(pub.circuit) for pub in pubs)
-        if compatible and not kwargs:
-            for pub, bound in zip(pubs, bound_arrays, strict=True):
-                pub_hits = []
-                for loc in np.ndindex(pub.shape):
-                    hit = self._lookup(bound[loc], pub.shots)
-                    if hit is None:
-                        break
-                    pub_hits.append(hit)
-                if len(pub_hits) != bound.size:
-                    break
-                hits.append(pub_hits)
-        if len(hits) == len(pubs):
-            results = []
-            for pub, pub_hits in zip(pubs, hits, strict=True):
-                pub_shots = pub.shots if pub.shots is not None else shots
-                array = np.empty(
-                    pub.shape + (pub_shots, (pub.circuit.num_clbits + 7) // 8),
-                    dtype=np.uint8,
-                )
-                for loc, hit in zip(np.ndindex(pub.shape), pub_hits, strict=True):
-                    samples = (
-                        int(state, 2)
-                        for state, count in hit["counts"].items()
-                        for _ in range(count)
-                    )
-                    array[loc] = BitArray.from_samples(
-                        samples, pub.circuit.num_clbits
-                    ).array
-                joint = BitArray(array, pub.circuit.num_clbits)
-                data = {
-                    reg.name: joint.slice_bits(
-                        [pub.circuit.find_bit(bit).index for bit in reg]
-                    )
-                    for reg in pub.circuit.cregs
-                }
-                results.append(
-                    SamplerPubResult(
-                        DataBin(shape=pub.shape, **data),
-                        {
-                            "shots": pub_shots,
-                            "osr": {
-                                "shot_order": "reconstructed_from_counts",
-                                "collection_ids": [
-                                    h["collection_ids"] for h in pub_hits
-                                ],
-                            },
-                        },
-                    )
-                )
-            return CachedJob(
-                PrimitiveResult(results, metadata={"osr_cache": True}), _from_cache=True
+    def _v1_result(
+        self, circuits: Sequence[QuantumCircuit], answers: Sequence[Answer]
+    ) -> CachedResult:
+        results = CachedResult([])
+        for circuit, answer in zip(circuits, answers, strict=True):
+            histogram = Histogram.from_shots(circuit.num_clbits, answer.shots)
+            total = histogram.shots
+            results.quasi_dists.append(
+                {state: n / total for state, n in histogram.to_counts().items()}
             )
+            results.metadata.append(
+                {
+                    "shots": total,
+                    "reused": True,
+                    "match": self.match,
+                    "shot_order": "reconstructed_from_counts",
+                    "collection_ids": answer.collection_ids,
+                    "runs": answer.sources(),
+                }
+            )
+        return results
+
+    def _run_v2(self, items, shots: int, kwargs, setup: Setup) -> CachedJob:
+        pubs = [SamplerPub.coerce(item, shots) for item in items]
+        points: list[tuple[QuantumCircuit, int]] = []
+        for pub in pubs:
+            bound: Any = pub.parameter_values.bind_all(pub.circuit)
+            for index in np.ndindex(pub.shape):
+                points.append((bound[index], pub.shots or shots))
+        known = self._known_call(kwargs) and all(
+            _register_bits(pub.circuit) for pub in pubs
+        )
+        if known:
+            answers = self._reuse(points, setup)
+            if answers is not None:
+                return CachedJob(self._v2_result(pubs, answers), _from_cache=True)
+        submitted = datetime.now(UTC)
         job = self.sampler.run(pubs, shots=shots, **kwargs)
 
-        def store(result):
-            if not compatible:
-                return
+        def record(result) -> None:
             if len(result) != len(pubs):
-                raise ValueError("sampler returned wrong number of PUB results")
-            job_id = getattr(job, "job_id", lambda: None)()
-            for pub, bound, res in zip(pubs, bound_arrays, result, strict=True):
-                # Reconstruct classical positions from aligned register shots, preserving correlations.
-                for loc in np.ndindex(pub.shape):
-                    counts = _joint_counts(pub.circuit, res.data, loc)
-                    circuit = self.osr_client.store_circuit(bound[loc])
-                    execution = self.osr_client.create_resource(
-                        "executions",
-                        {
-                            "backend": self._backend_name,
-                            "circuit_id": circuit["id"],
-                            "job_id": job_id,
-                            "data": {
-                                "pub_shape": list(pub.shape),
-                                "parameter_index": list(loc),
-                                "sampler_metadata": _jsonable(res.metadata),
-                            },
-                        },
-                    )
-                    self.osr_client.store_collection(
-                        counts,
-                        metadata={
-                            "result_kind": self._origin(),
-                            "n_qubits": pub.circuit.num_clbits,
-                            "backend": self._backend_name,
-                            "circuit_hash": circuit["circuit_hash"],
-                            "circuit_id": circuit["id"],
-                            "execution_id": execution["id"],
-                            "circuit_association": "confirmed",
-                            "metadata": {"sampler": "V2", "requested_shots": pub.shots},
-                        },
-                    )
+                raise ValueError("the sampler returned another number of results")
+            measured = [
+                (
+                    Histogram.from_shots(
+                        pub.circuit.num_clbits,
+                        _joint_shots(pub.circuit, answer.data, index),
+                    ),
+                    {
+                        "pub_shape": list(pub.shape),
+                        "parameter_index": list(index),
+                        "sampler_metadata": _jsonable(answer.metadata),
+                    },
+                )
+                for pub, answer in zip(pubs, result, strict=True)
+                for index in np.ndindex(pub.shape)
+            ]
+            job_id = str(job.job_id()) if isinstance(job, HasJobId) else None
+            self._record(points, measured, setup, submitted, job_id)
 
-        return CachedJob(
-            _backend_job=job, _on_result=store if self.auto_store else None
+        return CachedJob(_backend_job=job, _on_result=record if known else None)
+
+    def _v2_result(
+        self, pubs: Sequence[SamplerPub], answers: Sequence[Answer]
+    ) -> PrimitiveResult:
+        results = []
+        remaining = iter(answers)
+        for pub in pubs:
+            width = pub.circuit.num_clbits
+            parts = [next(remaining) for _ in np.ndindex(pub.shape)]
+            rows = np.zeros(
+                (*pub.shape, pub.shots or 0, (width + 7) // 8), dtype=np.uint8
+            )
+            for index, part in zip(np.ndindex(pub.shape), parts, strict=True):
+                rows[index] = part.shots
+            joint = BitArray(rows, width)
+            registers = {
+                register.name: joint.slice_bits(
+                    [pub.circuit.find_bit(bit).index for bit in register]
+                )
+                for register in pub.circuit.cregs
+            }
+            provenance = {
+                "reused": True,
+                "match": self.match,
+                "shot_order": "reconstructed_from_counts",
+                "collection_ids": [part.collection_ids for part in parts],
+                "runs": [part.sources() for part in parts],
+            }
+            results.append(
+                SamplerPubResult(
+                    DataBin(shape=pub.shape, **registers),
+                    {"shots": joint.num_shots, "osr": provenance},
+                )
+            )
+        return PrimitiveResult(results, metadata={"osr_cache": True})
+
+    def _known_call(self, extra: Iterable[str]) -> bool:
+        """Other run options can change the results in ways that are not known."""
+        names = ", ".join(sorted(extra))
+        if names:
+            self._explain(f"it was called with other run options ({names})")
+        return not names
+
+    def _explain(self, problem: str) -> None:
+        """Say once why the cache does nothing for this sampler."""
+        if self._explained != problem:
+            self._explained = problem
+            log.warning("OSR does not reuse the results of this sampler: %s", problem)
+
+    def _reuse(
+        self, circuits: Sequence[tuple[QuantumCircuit, int]], setup: Setup
+    ) -> list[Answer] | None:
+        """Answer every request with stored shots, or none of them."""
+        if setup.problem is not None:
+            self._explain(setup.problem)
+            return None
+        points: dict[str, Point] = {}
+        pools: dict[str, list[Run]] = {}
+        needed = Counter[str]()
+        requests: list[tuple[Point, int]] = []
+        with self._lock:
+            for circuit, shots in circuits:
+                if not 1 <= circuit.num_clbits <= 256:
+                    return None
+                point = self._point(circuit, setup)
+                key = point.key
+                if key not in points:
+                    points[key] = point
+                    pools[key] = self._stored(point)
+                requests.append((point, shots))
+                needed[key] += shots
+                if self._server is None and self._unused(pools[key]) < needed[key]:
+                    return None
+            wanted = [(point.key, shots) for point, shots in requests]
+            slices = plan(pools, wanted, self._used)
+            if slices is None and self._server is not None:
+                if not self._fetch(self._server, points, pools, needed):
+                    return None
+                pools = {key: self._stored(point) for key, point in points.items()}
+                slices = plan(pools, wanted, self._used)
+            if slices is None:
+                return None
+            answers = [
+                self._answer(point, chosen)
+                for (point, _), chosen in zip(requests, slices, strict=True)
+            ]
+            for chosen in slices:
+                self._used.update({part.run.id: part.stop for part in chosen})
+        return answers
+
+    def _unused(self, runs: Iterable[Run]) -> int:
+        return sum(run.shots - self._used.get(run.id, 0) for run in runs)
+
+    def _point(self, circuit: QuantumCircuit, setup: Setup) -> Point:
+        form = None
+        if self.match != "exact":
+            form = physical_form(circuit, setup.is_free)
+        # A circuit without a physical form can still be identical to another.
+        exact = circuit_to_hash(circuit) if form is None else None
+        broad = self.match == "ideal"
+        query = Query(
+            backend=setup.backend or "",
+            width=circuit.num_clbits,
+            options=canonical_text(setup.options or {}),
+            exact=None if broad else exact,
+            physical=None if broad or form is None else form.hash,
+            executed_after=self._after,
+            executed_before=self._before,
+            calibration_id=self.calibration_id,
+        )
+        key = exact or ""
+        if form is not None:
+            key = f"{form.hash} {form.outputs}" if broad else form.hash
+        return Point(circuit, form, exact, query, key)
+
+    def _stored(self, point: Point) -> list[Run]:
+        server = None if self._server is None else self._server.url
+        return list(
+            self._matching(point, self._runs.find(point.query, server), self._runs)
         )
 
+    def _matching(
+        self, point: Point, runs: Iterable[Run], source: RunSource
+    ) -> Iterator[Run]:
+        """Select the runs of similar circuits, among those that meet the query."""
+        if self.match != "ideal":
+            yield from runs
+            return
+        comparison = Comparison(point.form or ideal_form(point.circuit), self._memory)
+        for run in runs:
+            if comparison.full and source is not self._runs:
+                return
 
-def _register_bits(circuit):
+            def load(run: Run = run) -> PhysicalForm | None:
+                text = source.form(run)
+                if text is None or run.outputs is None:
+                    return None
+                return PhysicalForm(text, run.outputs)
+
+            # The first test needs no simulation: a run measured for this same circuit
+            # is found again whatever the number of other circuits.
+            if (
+                point.similarity(run) is not None
+                or run.physical is not None
+                and comparison.check((run.physical, run.outputs), load) == Verdict.MATCH
+            ):
+                yield run
+
+    def _published(self, point: Point, server: ServerRuns) -> Iterator[Run]:
+        """Runs of a server that can answer a request, the closest ones first."""
+        physical = None if point.form is None else point.form.hash
+        same = replace(point.query, exact=point.exact, physical=physical)
+        yield from server.find(same)
+        if same != point.query:
+            yield from self._matching(point, server.find(point.query), server)
+
+    def _fetch(
+        self,
+        server: ServerRuns,
+        points: Mapping[str, Point],
+        pools: Mapping[str, Sequence[Run]],
+        needed: Mapping[str, int],
+    ) -> bool:
+        """Copy the missing runs from the server, if it has enough.
+
+        The copies fix the order in which these runs are used. In the local store, they
+        let a script be replayed whatever is published later, and without the server.
+        """
+        missing: dict[str, Run] = {}
+        unused: dict[str, int] = {}
+        # Without its server, the cache still works.
+        try:
+            for key, point in points.items():
+                shortage = needed[key] - self._unused(pools[key])
+                known = {run.id for run in pools[key]}
+                if shortage <= 0:
+                    continue
+                for run in self._published(point, server):
+                    if run.id not in known:
+                        missing.setdefault(run.id, run)
+                        # Several circuits of the call can use the same run.
+                        left = unused.setdefault(run.id, self._unused([run]))
+                        unused[run.id] = max(0, left - shortage)
+                        shortage -= left
+                    if shortage <= 0:
+                        break
+                else:
+                    return False
+            histograms = [server.histogram(run) for run in missing.values()]
+        except (httpx.HTTPError, ValueError) as error:
+            log.warning("OSR could not use the server %s: %s", server.url, error)
+            return False
+        forms = [server.form(run) for run in missing.values()]
+        copies = self.store if self.auto_store else self._runs
+        copies.add(
+            list(zip(missing.values(), histograms, strict=True)),
+            [form for form in forms if form is not None],
+        )
+        return True
+
+    def _answer(self, point: Point, slices: Sequence[Slice[Run]]) -> Answer:
+        parts = []
+        for part in slices:
+            histogram = self._runs.histogram(part.run)
+            shots = draw(histogram, part.run.id, part.start, part.stop)
+            if point.form is not None and part.run.physical == point.form.hash:
+                order = bit_order(part.run.outputs or (), point.form.outputs)
+                if order is None:
+                    raise ValueError(f"the measurements of run {part.run.id} differ")
+                shots = move_shots(shots, order)
+            parts.append(shots)
+        return Answer(np.concatenate(parts), slices, point)
+
+    def _record(
+        self,
+        circuits: Sequence[tuple[QuantumCircuit, int]],
+        measured: Sequence[tuple[Histogram, Mapping[str, Any]]],
+        setup: Setup,
+        submitted: datetime,
+        job_id: str | None,
+    ) -> None:
+        """Store, and publish if asked, what the sampler has just measured."""
+        reusable = setup.problem is None
+        if not (self.publish or self.auto_store and reusable):
+            return
+        now = datetime.now(UTC)
+        runs = []
+        for (circuit, _), (histogram, _) in zip(circuits, measured, strict=True):
+            form = physical_form(circuit, setup.is_free)
+            run = Run(
+                id=str(uuid4()),
+                backend=setup.backend or "",
+                width=circuit.num_clbits,
+                options=canonical_text(setup.options or {}),
+                exact=circuit_to_hash(circuit),
+                physical=None if form is None else form.hash,
+                outputs=None if form is None else form.outputs,
+                shots=histogram.shots,
+                executed_from=submitted,
+                executed_to=now,
+                details={"job_id": job_id},
+            )
+            runs.append((run, histogram, form))
+        with self._lock:
+            # The caller has just received these shots.
+            self._used.update({run.id: run.shots for run, _, _ in runs})
+        if self.auto_store and reusable:
+            self.store.add(
+                [(run, histogram) for run, histogram, _ in runs],
+                [form.text for _, _, form in runs if form is not None],
+            )
+        if self.publish and self._server is not None:
+            for (run, histogram, form), (circuit, shots), (_, execution) in zip(
+                runs, circuits, measured, strict=True
+            ):
+                self._server.publish(
+                    run,
+                    histogram,
+                    circuit,
+                    form=form,
+                    options=setup.options,
+                    result_kind=setup.result_kind,
+                    job_id=job_id,
+                    execution=execution,
+                    metadata={"sampler": "V2", "requested_shots": shots},
+                )
+
+
+def _time(text: str | None) -> datetime | None:
+    if text is None:
+        return None
+    time = datetime.fromisoformat(text)
+    if time.tzinfo is None:
+        raise ValueError(f"{text!r} needs a time zone, such as 2026-01-31T12:00:00Z")
+    return time
+
+
+def _register_bits(circuit: QuantumCircuit) -> bool:
+    """Whether every classical bit belongs to a register, where its value is returned."""
     return bool(circuit.cregs) and set(circuit.clbits) == {
         bit for reg in circuit.cregs for bit in reg
     }
 
 
-def _joint_counts(circuit, data, loc):
-    registers = [(reg, data[reg.name]) for reg in circuit.cregs]
-    nshots = registers[0][1].num_shots
+def _joint_shots(circuit: QuantumCircuit, data: Any, index: tuple[int, ...]) -> Shots:
+    """Join the registers of a result, shot by shot, into the bits of the circuit."""
+    registers = [(register, data[register.name]) for register in circuit.cregs]
+    if any(not isinstance(bits, BitArray) for _, bits in registers):
+        raise ValueError("the sampler did not return classified shots")
+    count = registers[0][1].num_shots
     if any(
-        bits.num_shots != nshots or bits.num_bits != len(reg) for reg, bits in registers
+        bits.num_shots != count or bits.num_bits != len(register)
+        for register, bits in registers
     ):
         raise ValueError("register data dimensions differ from circuit")
-    counts = {}
-    for shot in range(nshots):
-        state = 0
-        seen = {}
-        for reg, bits in registers:
-            value = int.from_bytes(bits.array[loc][shot].tobytes(), "big")
-            for i, bit in enumerate(reg):
-                position = circuit.find_bit(bit).index
-                actual = (value >> i) & 1
-                if position in seen and seen[position] != actual:
-                    raise ValueError("overlapping registers disagree")
-                seen[position] = actual
-                state |= actual << position
-        counts[state] = counts.get(state, 0) + 1
-    return counts
+    joint = np.zeros((count, circuit.num_clbits), np.uint8)
+    seen = set()
+    for register, bits in registers:
+        values = unpack(bits.array[index])
+        for i, bit in enumerate(register):
+            position = circuit.find_bit(bit).index
+            if position in seen and (joint[:, position] != values[:, i]).any():
+                raise ValueError("overlapping registers disagree")
+            seen.add(position)
+            joint[:, position] = values[:, i]
+    return pack(joint)
 
 
-def _jsonable(value):
-    import json
+def _joint_counts(circuit: QuantumCircuit, data: Any, loc: tuple[int, ...]):
+    shots = _joint_shots(circuit, data, loc)
+    return Histogram.from_shots(circuit.num_clbits, shots).to_counts()
 
-    return json.loads(
-        json.dumps(
-            value, default=lambda v: v.tolist() if hasattr(v, "tolist") else str(v)
-        )
-    )
+
+@runtime_checkable
+class HasToList(Protocol):
+    def tolist(self) -> Any: ...
+
+
+def _jsonable(value: Any) -> Any:
+    def convert(item: Any) -> Any:
+        return item.tolist() if isinstance(item, HasToList) else str(item)
+
+    return json.loads(json.dumps(value, default=convert))

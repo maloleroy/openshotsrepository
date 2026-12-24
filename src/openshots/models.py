@@ -1,14 +1,23 @@
 """Public data models. Ingestion time and execution time are separate."""
 
-from __future__ import annotations
-
 import hashlib
+import math
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import Any, Protocol
 
-if TYPE_CHECKING:
-    from openshots.client import OSRClient
+import httpx
+
+from openshots.binary import decode_block
+from openshots.layouts import BitOrder, state_mover
+
+
+class Connection(Protocol):
+    """What a collection needs from OSRClient to read its content."""
+
+    @property
+    def client(self) -> httpx.Client: ...
 
 
 @dataclass
@@ -21,6 +30,8 @@ class ShotMetadata:
     result_kind: str = "hardware_counts"
     executed_at: datetime | None = None
     provenance: dict[str, Any] = field(default_factory=dict)
+    bit_order: BitOrder | None = None
+    """See `Collection.bit_order`."""
 
 
 @dataclass
@@ -38,7 +49,13 @@ class Collection:
     """Metadata and lazy, bounded-memory access to a published result."""
 
     metadata: dict[str, Any]
-    _client: OSRClient
+    """The stored record, which describes the circuit that was measured."""
+    _client: Connection
+    bit_order: BitOrder | None = None
+    """None if the states are those stored on the server. Otherwise, a search found this
+    result for a circuit that puts the same measurements in other classical bits, and
+    the states were moved to them: bit `i` of a state is the stored bit `bit_order[i]`.
+    """
 
     @property
     def id(self) -> str:
@@ -48,9 +65,22 @@ class Collection:
     def weighted(self) -> bool:
         return not self.metadata["result_kind"].endswith("_counts")
 
-    def iter_entries(self):
-        from openshots.binary import decode_block
+    def iter_entries(self) -> Iterator[tuple[int, int | float]]:
+        """Read states and their values, one block at a time.
 
+        They come by increasing stored state: if `bit_order` is given, the states that
+        this returns are not sorted.
+        """
+        entries = self._stored_entries()
+        if self.bit_order is None:
+            yield from entries
+            return
+        move = state_mover(self.bit_order)
+        for state, value in entries:
+            yield move(state), value
+
+    def _stored_entries(self) -> Iterator[tuple[int, int | float]]:
+        """The content of the server, once its checksums, order and total are checked."""
         previous = -1
         entries = 0
         total = 0
@@ -78,8 +108,6 @@ class Collection:
                 entries += 1
                 total += value
                 yield state, value
-        import math
-
         if (
             entries != self.metadata["entries"]
             or (not self.weighted and total != self.metadata["shots"])
@@ -94,9 +122,10 @@ class Collection:
 
     def values(self, *, as_int: bool = False) -> dict:
         width = self.metadata["n_qubits"]
+        entries = self.iter_entries()
         return {
             state if as_int else format(state, f"0{width}b"): value
-            for state, value in self.iter_entries()
+            for state, value in (entries if self.bit_order is None else sorted(entries))
         }
 
     def shot(self) -> Shot:
@@ -124,8 +153,23 @@ class Collection:
                 if m.get("executed_at")
                 else None,
                 m,
+                self.bit_order,
             ),
         )
+
+
+def _reordered_bits(circuit: Any) -> str:
+    """Comment on the positions of bits, for registers that do not follow their order.
+
+    OpenQASM only knows the registers. Without this comment, circuits that use other
+    qubits or give other counts would have the same text.
+    """
+    comment = ""
+    for name, registers in (("qubits", circuit.qregs), ("clbits", circuit.cregs)):
+        places = [circuit.find_bit(bit).index for reg in registers for bit in reg]
+        if places != sorted(places):
+            comment += f"// positions of the {name} of the registers: {places}\n"
+    return comment
 
 
 def circuit_fingerprint(circuit: Any) -> tuple[bytes, str, str, str]:
@@ -141,7 +185,8 @@ def circuit_fingerprint(circuit: Any) -> tuple[bytes, str, str, str]:
     if circuit.num_parameters:
         raise ValueError("bind circuit parameters before storing or querying")
     try:
-        return dumps(circuit).encode("utf-8"), "qasm3-sha256-v1", "qasm3", "text/plain"
+        text = dumps(circuit) + _reordered_bits(circuit)
+        return text.encode("utf-8"), "qasm3-sha256-v1", "qasm3", "text/plain"
     except QASM3ExporterError:
         from io import BytesIO
 

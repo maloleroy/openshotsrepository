@@ -9,8 +9,16 @@ Make sure the server is running:
 """
 
 import os
+import random
+from collections import Counter
 
 import pytest
+
+from openshots import LocalStore, Shot, results
+from openshots.models import circuit_to_hash
+from tests.stand_ins import Device, cache
+from tests.stand_ins import counts as joint_counts
+from tests.test_layouts import Places, by_qubit, circuit, shuffled
 
 # Skip all tests if server is not available
 pytestmark = pytest.mark.skipif(
@@ -114,52 +122,211 @@ class TestIntegration:
         assert 0 in combined or 3 in combined
 
 
-def test_v2_cache_round_trip_and_autostore(client):
-    from types import SimpleNamespace
+def bell(angle: float):
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+
+    qc = QuantumCircuit(
+        QuantumRegister(2, "q"), ClassicalRegister(1, "a"), ClassicalRegister(1, "b")
+    )
+    qc.ry(angle, 0)
+    qc.cx(0, 1)
+    qc.measure([0, 1], [0, 1])
+    return qc
+
+
+def reordered(angle: float):
+    """The same circuit, with its results in the other order."""
+    from qiskit import QuantumCircuit
+
+    qc = QuantumCircuit(2, 2)
+    qc.ry(angle, 0)
+    qc.cx(0, 1)
+    qc.measure([1, 0], [0, 1])
+    return qc
+
+
+def folded(angle: float):
+    qc = bell(angle)
+    qc.data.insert(1, qc.data[1])
+    qc.data.insert(1, qc.data[1])
+    return qc
+
+
+def test_published_runs_reach_other_users(client, tmp_path):
     from uuid import uuid4
 
-    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from openshots import LocalStore
+    from tests.stand_ins import Device, cache, counts
+
+    name = f"device-{uuid4()}"
+
+    def user(folder: str, **settings):
+        store = LocalStore(tmp_path / folder / "runs.sqlite3")
+        return cache(Device(name=name), client, store=store, **settings)
+
+    # Nothing is published unless it is asked.
+    user("a").run(bell(1.0), shots=300).result()
+    assert list(client.iter_collections(backend=name)) == []
+
+    job = user("b", publish=True).run([bell(1.0), folded(1.0)], shots=300)
+    job.result()
+    published = list(client.iter_collections(backend=name))
+    assert len(published) == 2
+    assert {c.metadata["result_kind"] for c in published} == {"hardware_counts"}
+
+    received = user("c").run(bell(1.0), shots=300)
+    assert received.from_cache
+    assert counts(bell(1.0), received) == counts(bell(1.0), job)
+    origin = received.result()[0].metadata["osr"]
+    assert origin["collection_ids"][0][0] in {c.id for c in published}
+    # The same script gets the same shots again, and other objects do not run out.
+    assert counts(bell(1.0), user("c").run(bell(1.0), shots=300)) == counts(
+        bell(1.0), job
+    )
+    same = user("d").run(reordered(1.0), shots=300)
+    assert same.from_cache
+    assert counts(reordered(1.0), same) == counts(bell(1.0), job)
+
+    assert not user("e", match="exact").run(reordered(1.0), shots=300).from_cache
+    assert not user("f").run(bell(1.0), shots=301).from_cache
+    assert user("g", match="ideal").run(bell(1.0), shots=600).from_cache
+    assert not user("h").run(bell(1.1), shots=300).from_cache
+    assert not user("i", options={"twirling": True}).run(bell(1.0)).from_cache
+
+
+def test_results_without_options_are_found_but_not_reused(client, tmp_path):
+    from uuid import uuid4
+
+    from openshots import results
+    from tests.stand_ins import Device, cache
+
+    name = f"device-{uuid4()}"
+    client.store_shot({"00": 10, "11": 10}, backend=name, circuit=bell(1.0), n_qubits=2)
+    assert not cache(Device(name=name), client).run(bell(1.0), shots=5).from_cache
+    for match in ("exact", "physical", "ideal"):
+        query = results(client).filter(backend=name, circuit=bell(1.0), match=match)
+        assert query.all()[0].counts == {"00": 10, "11": 10}
+
+
+def test_searches_by_match_level(client):
+    from uuid import uuid4
+
+    from openshots import results
+
+    name = f"device-{uuid4()}"
+    for i, qc in enumerate((bell(1.0), reordered(1.0), folded(1.0), bell(1.1))):
+        client.store_shot({"00": i + 1}, backend=name, circuit=qc, n_qubits=2)
+    expected = {"exact": [1], "physical": [2, 1], "ideal": [3, 2, 1]}
+    for match, shots in expected.items():
+        query = results(client).filter(backend=name, circuit=bell(1.0), match=match)
+        assert [counts["00"] for counts in query] == shots
+        assert query.count() == len(shots)
+        if match == "ideal":
+            assert query.report is not None and query.report.complete
+            assert query.report.rejected == 1
+
+
+def test_counts_come_back_in_the_bits_of_the_circuit(client, tmp_path):
+    """Eleven qubits, several registers, and one classical bit that is never set."""
+    rng, angle = random.Random(3), random.uniform(0.5, 2.5)
+    places: Places = [*range(11), None]
+    published: Counter[frozenset[int]] = Counter()
+    hashes = []
+    for i, registers in enumerate([[3, 9], [12], [5, 1, 6]]):
+        layout = shuffled(rng, places)
+        qc = circuit(layout, registers, angle)
+        store = LocalStore(tmp_path / f"publisher{i}.sqlite3")
+        device = Device(seed=random.randrange(2**20), name="layouts")
+        sampler = cache(device, client, publish=True, auto_store=False, store=store)
+        # Different options: each run is measured instead of reusing the previous one.
+        sampler.options = {"run": i}
+        published += by_qubit(joint_counts(qc, sampler.run(qc, shots=100)), layout)
+        hashes.append(circuit_to_hash(qc))
+    wanted = shuffled(rng, places)
+    qc = circuit(wanted, [2, 7, 3], angle)
+    for match in ("physical", "ideal"):
+        query = results(client).filter(circuit=qc, match=match, backend="layouts")
+        assert query.count() == 3
+        assert by_qubit(query.concat(), wanted) == published
+        assert sum((by_qubit(found, wanted) for found in query), Counter()) == published
+        first = query.first()
+        assert isinstance(first, Shot) and first.metadata.bit_order is not None
+        # The record on the server is still in the bits of its own circuit.
+        stored = client.get_collection(first.id)
+        assert stored.bit_order is None and stored.values() != first.counts
+        assert sorted(stored.values().values()) == sorted(first.counts.values())
+        listed = client.iter_collections(circuit=qc, match=match, backend="layouts")
+        assert [c.metadata["circuit_hash"] for c in listed] == hashes[::-1]
+
+    received: Counter[frozenset[int]] = Counter()
+    for i in range(3):
+        store = LocalStore(tmp_path / f"reader{i}.sqlite3")
+        sampler = cache(
+            Device(name="layouts"),
+            client,
+            options={"run": i},
+            auto_store=i > 0,
+            store=store,
+        )
+        for shots in (30, 70):
+            job = sampler.run(qc, shots=shots)
+            assert job.from_cache
+            received += by_qubit(joint_counts(qc, job), wanted)
+        assert store.path.exists() == (i > 0)
+    assert received == published
+
+
+def test_sampling_on_the_server_requires_the_options(client):
+    from uuid import uuid4
+
+    import httpx
+
+    from openshots.models import circuit_to_hash
+
+    name = f"device-{uuid4()}"
+    options = {"scheme": "sampler-options-v1", "sampler": "declared", "options": {}}
+    client.store_shot(
+        {"00": 10},
+        backend=name,
+        circuit=bell(1.0),
+        n_qubits=2,
+        sampler_options=options,
+    )
+
+    def sample(value: dict) -> dict:
+        return client.sample_cache(
+            backend=name,
+            n_qubits=2,
+            shots=4,
+            sampler_options=value,
+            circuit_hash=circuit_to_hash(bell(1.0)),
+        )
+
+    assert sample(options)["counts"] == {"00": 4}
+    assert not sample({**options, "options": {"twirling": True}})["hit"]
+    with pytest.raises(httpx.HTTPStatusError):
+        sample({})
+
+
+def test_simulated_results_are_published_as_such(client):
+    from uuid import uuid4
+
     from qiskit.primitives import StatevectorSampler
 
     from openshots import SamplerCache
-    from openshots.cache import _joint_counts
 
-    backend = f"integration_v2_{uuid4()}"
-    q = QuantumRegister(2, "q")
-    a = ClassicalRegister(1, "alpha")
-    b = ClassicalRegister(1, "beta")
-    qc = QuantumCircuit(q, a, b)
-    qc.h(0)
-    qc.cx(0, 1)
-    qc.measure(0, a)
-    qc.measure(1, b)
-    client.store_shot({"00": 10, "11": 10}, backend=backend, circuit=qc, n_qubits=2)
-
-    class HitSampler:
-        def __init__(self):
-            self.backend = SimpleNamespace(name=backend, simulator=False)
-
-        def run(self, pubs, *, shots):
-            raise AssertionError("hardware called on cache hit")
-
-    result = SamplerCache(HitSampler(), client).run([qc, qc], shots=7)
-    assert result.from_cache
-    actual = result.result()
-    assert len(actual) == 2
-    assert sum(_joint_counts(qc, actual[0].data, ()).values()) == 7
+    name = f"simulator-{uuid4()}"
     simulator = SamplerCache(
-        StatevectorSampler(seed=1),
-        client,
-        _backend_name=f"{backend}_sim",
-        result_kind="simulation_counts",
+        StatevectorSampler(seed=1), client, _backend_name=name, publish=True
     )
-    job = simulator.run(qc, shots=11)
+    job = simulator.run(bell(1.0), shots=11)
     assert not job.from_cache
     returned = job.result()
     assert job.result() is returned
-    rows = client.query_shots(backend=f"{backend}_sim")
+    rows = client.query_shots(backend=name)
     assert len(rows) == 1 and sum(rows[0].counts.values()) == 11
     assert rows[0].metadata.result_kind == "simulation_counts"
+    assert not simulator.run(bell(1.0), shots=11).from_cache
 
 
 def test_equivalent_problems_translate_states_and_objectives(client):
